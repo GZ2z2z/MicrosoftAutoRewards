@@ -8,8 +8,9 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from app.config import APP_DIR, load_config, resolve_profile_dir, update_config
 from app.engine.browser import release_profile_locks
@@ -18,6 +19,9 @@ from app.logger import logger
 WIN_TASK_NAME = "MicrosoftRewards_DesktopAuto"
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_VALUE = "MicrosoftRewardsDesktop"
+
+_WIN_TASK_CACHE: Dict[str, Any] = {"value": None, "ts": 0.0}
+_WIN_TASK_CACHE_TTL = 60.0
 
 
 def _normalize_time(time_str: str) -> str:
@@ -43,21 +47,30 @@ def _get_launch_command(flag: str, exe_override: Optional[str] = None) -> tuple[
     return exe, f'"{main_py}" {flag}'
 
 
-def is_windows_task_installed() -> bool:
+def is_windows_task_installed(force_refresh: bool = False) -> bool:
     if sys.platform != "win32":
         return False
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _WIN_TASK_CACHE["value"] is not None
+        and (now - float(_WIN_TASK_CACHE["ts"])) < _WIN_TASK_CACHE_TTL
+    ):
+        return bool(_WIN_TASK_CACHE["value"])
     try:
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-             f"(Get-ScheduledTask -TaskName '{WIN_TASK_NAME}' -ErrorAction SilentlyContinue) -ne $null"],
-            capture_output=True,
-            text=True,
-            timeout=6,
+            ["schtasks", "/Query", "/TN", WIN_TASK_NAME],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
             creationflags=0x08000000,
         )
-        return "True" in (res.stdout or "")
+        installed = res.returncode == 0
+        _WIN_TASK_CACHE["value"] = installed
+        _WIN_TASK_CACHE["ts"] = now
+        return installed
     except Exception:
-        return False
+        return bool(_WIN_TASK_CACHE["value"]) if _WIN_TASK_CACHE["value"] is not None else False
 
 
 def install_windows_task(time_str: str = "08:30", exe_override: Optional[str] = None) -> bool:
@@ -84,6 +97,8 @@ def install_windows_task(time_str: str = "08:30", exe_override: Optional[str] = 
         creationflags=0x08000000,
     )
     if res.returncode == 0:
+        _WIN_TASK_CACHE["value"] = True
+        _WIN_TASK_CACHE["ts"] = time.monotonic()
         update_config({"schedule": {"win_task_installed": True, "time": norm_time}})
         logger.success(f"已注册隐藏后台 Windows 计划任务 ({norm_time} 起每小时无感自检 + 开机自启，不弹窗)", "scheduler")
         return True
@@ -100,6 +115,8 @@ def uninstall_windows_task() -> bool:
         capture_output=True,
         creationflags=0x08000000,
     )
+    _WIN_TASK_CACHE["value"] = False
+    _WIN_TASK_CACHE["ts"] = time.monotonic()
     update_config({"schedule": {"win_task_installed": False}})
     logger.info("已卸载 Windows 定时任务。", "scheduler")
     return True

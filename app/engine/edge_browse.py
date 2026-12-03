@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from app.engine.browser import send_browser_to_background, simulate_scroll, wait_for_document_ready
-from app.engine.inspector import DASHBOARD_URL, RewardsInspector
+from app.engine.inspector import RewardsInspector
 from app.logger import logger
 
 EDGE_STREAK_LAUNCH_URL = (
@@ -26,8 +26,7 @@ EDGE_STREAK_LAUNCH_URL = (
 BING_STREAK_ACTIVATE_URL = "https://www.bing.com/?rwgbopen=1&FORM=rwbsl1"
 
 BROWSE_URLS = [
-    "https://www.msn.cn/zh-cn",
-    "https://www.bing.com/news",
+    "https://www.bing.com/search?q=world+news+today&FORM=HDRSC1",
     "https://www.bing.com/search?q=%E7%A7%91%E6%8A%80%E5%89%8D%E6%B2%BF%E6%96%B0%E9%97%BB&FORM=HDRSC1",
     "https://www.bing.com/search?q=James+Webb+Space+Telescope+images&FORM=HDRSC1",
     "https://www.bing.com/search?q=%E4%B8%96%E7%95%8C%E8%87%AA%E7%84%B6%E9%81%97%E4%BA%A7%E9%A3%8E%E5%85%89&FORM=HDRSC1",
@@ -39,11 +38,7 @@ BROWSE_URLS = [
 
 def _check_edge_progress(driver, inspector: RewardsInspector, browse_tab: str, check_tab: str) -> Dict[str, Any]:
     driver.switch_to.window(check_tab)
-    driver.get(DASHBOARD_URL)
-    wait_for_document_ready(driver, 15)
-    time.sleep(3.0)
-    dash = inspector._parse_dashboard()
-    tile = (dash.get("activities") or {}).get("edgeBrowse")
+    tile = inspector.get_edge_browse_tile()
     driver.switch_to.window(browse_tab)
     return tile or {"current": 0, "target": 30}
 
@@ -54,16 +49,16 @@ def run_edge_30min_browsing(
     max_extra_minutes: int = 15,
     stop_event=None,
     progress_cb=None,
+    initial_tile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute Edge 30-minute browsing streak until verified 30/30 or dynamic timeout.
     """
     logger.info("正在检查【Edge 30 分钟浏览打卡】进度...", "edge_browse")
-    dash = inspector._parse_dashboard()
-    edge_tile = (dash.get("activities") or {}).get("edgeBrowse")
+    edge_tile = initial_tile if (initial_tile and initial_tile.get("target")) else inspector.get_edge_browse_tile()
 
     if not edge_tile:
-        logger.info("当前账号仪表盘未包含【Microsoft Edge 30分钟浏览】卡片，跳过。", "edge_browse")
+        logger.info("当前账号未包含【Microsoft Edge 30分钟浏览】卡片，跳过。", "edge_browse")
         return {"available": False, "completed": True, "current_min": 0, "target_min": 30}
 
     cur_min = edge_tile["current"]
@@ -127,16 +122,16 @@ def run_edge_30min_browsing(
             except Exception:
                 pass
 
-            # Sleep ~22s in small increments so stop_event reacts immediately
-            for _ in range(44):
+            # Sleep ~45s in small increments so stop_event reacts immediately and CPU stays low
+            for _ in range(90):
                 if stop_event and stop_event.is_set():
                     break
                 time.sleep(0.5)
             if stop_event and stop_event.is_set():
                 break
 
-            # Switch article/page every ~130 seconds
-            if time.time() - last_nav_ts >= 130:
+            # Switch article/page every ~180 seconds
+            if time.time() - last_nav_ts >= 180:
                 last_nav_ts = time.time()
                 idx += 1
                 try:

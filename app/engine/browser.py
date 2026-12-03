@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+import psutil
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.chrome.service import Service as ChromeService
@@ -51,36 +52,45 @@ def detect_available_browser() -> str:
     return "chrome"
 
 
+def _matching_profile_procs(profile_dir: Path):
+    """Yield live Edge/Chrome processes whose cmdline explicitly points to profile_dir."""
+    resolved = str(profile_dir.resolve()).lower()
+    target_names = {"msedge.exe", "chrome.exe", "msedge", "microsoft-edge", "chrome", "google-chrome"}
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name not in target_names:
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+            if resolved and resolved in cmdline:
+                yield proc
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+
+def is_profile_browser_running(profile_dir: Path) -> bool:
+    """Return True if an Edge/Chrome process is currently running for profile_dir."""
+    return any(True for _ in _matching_profile_procs(profile_dir))
+
+
 def release_profile_locks(profile_dir: Path):
     """
     Only terminate orphaned automation processes whose command line explicitly
     references this exact profile_dir. Never touch the user's normal Edge windows.
     """
-    resolved = str(profile_dir.resolve())
-    if sys.platform == "win32":
+    procs = list(_matching_profile_procs(profile_dir))
+    for proc in procs:
         try:
-            escaped = resolved.replace("'", "''")
-            ps_script = (
-                f"$target = '{escaped}'; "
-                "$procs = Get-CimInstance Win32_Process | Where-Object { "
-                "($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and "
-                "$_.CommandLine -and $_.CommandLine.Contains($target) }; "
-                "foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }"
-            )
-            creationflags = 0x08000000  # CREATE_NO_WINDOW
-            subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-                capture_output=True,
-                timeout=6,
-                creationflags=creationflags,
-            )
-        except Exception:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
-    else:
-        try:
-            subprocess.run(["pkill", "-f", resolved], capture_output=True, timeout=3)
-        except Exception:
-            pass
+    if procs:
+        _, alive = psutil.wait_procs(procs, timeout=2.5)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
 
     for lock_name in ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"]:
         lf = profile_dir / lock_name
@@ -93,8 +103,8 @@ def release_profile_locks(profile_dir: Path):
 
 def send_browser_to_background(driver, browser_name: str = "msedge"):
     """
-    Push the non-headless Edge window behind other windows without minimizing it,
-    keeping Windows desktop composition and native Edge 30-min telemetry active.
+    Push the non-headless Edge window off-screen and behind other windows with WS_EX_NOACTIVATE
+    so it never pops up or steals focus while keeping native Edge 30-min telemetry active.
     """
     if sys.platform != "win32":
         return
@@ -105,11 +115,24 @@ def send_browser_to_background(driver, browser_name: str = "msedge"):
         except Exception:
             pass
 
+        driver_pids = set()
+        try:
+            svc_proc = getattr(getattr(driver, "service", None), "process", None)
+            if svc_proc and svc_proc.pid:
+                parent = psutil.Process(svc_proc.pid)
+                driver_pids = {p.pid for p in parent.children(recursive=True)}
+                driver_pids.add(svc_proc.pid)
+        except Exception:
+            pass
+
         user32 = ctypes.windll.user32
         HWND_BOTTOM = 1
+        GWL_EXSTYLE = -20
+        WS_EX_NOACTIVATE = 0x08000000
         SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
 
         matched = []
 
@@ -117,21 +140,37 @@ def send_browser_to_background(driver, browser_name: str = "msedge"):
         def enum_cb(hwnd, lparam):
             if not user32.IsWindowVisible(hwnd):
                 return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
+            pid_val = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if driver_pids and pid_val.value in driver_pids:
+                matched.append((hwnd, True))
                 return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            wtitle = buf.value
-            if title and title[:20] in wtitle:
-                matched.append(hwnd)
-            elif "Microsoft" in wtitle and "Edge" in wtitle:
-                matched.append(hwnd)
+            if not driver_pids and title:
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if title[:20] in buf.value:
+                        matched.append((hwnd, False))
             return True
 
         user32.EnumWindows(enum_cb, 0)
-        for hwnd in matched:
-            user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        for hwnd, exact_pid in matched:
+            try:
+                ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE)
+            except Exception:
+                pass
+            if exact_pid:
+                user32.SetWindowPos(
+                    hwnd, HWND_BOTTOM, -2400, -2400, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            else:
+                user32.SetWindowPos(
+                    hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
     except Exception:
         pass
 
@@ -156,7 +195,7 @@ def create_driver(
     def build_opts(is_chrome: bool):
         opts = ChromeOptions() if is_chrome else EdgeOptions()
         opts.add_argument(f"--user-data-dir={profile_dir.resolve()}")
-        opts.add_argument("--window-size=1320,880")
+        opts.add_argument("--window-size=1024,720" if mode == "background_window" else "--window-size=1320,880")
         opts.add_argument("--lang=zh-CN")
         opts.add_argument("--no-sandbox")
         opts.add_argument("--disable-dev-shm-usage")
@@ -170,12 +209,22 @@ def create_driver(
         opts.add_argument("--no-default-browser-check")
         opts.add_argument("--disk-cache-size=20971520")
         opts.add_argument("--media-cache-size=10485760")
+        # Low-resource flags
+        opts.add_argument("--mute-audio")
+        opts.add_argument("--disable-sync")
+        opts.add_argument("--disable-translate")
+        opts.add_argument("--disable-default-apps")
+        opts.add_argument("--js-flags=--max-old-space-size=256")
 
         if mode == "background_window":
             opts.add_argument("--window-position=-2400,-2400")
+            opts.add_argument("--renderer-process-limit=2")
         elif mode == "headless":
             opts.add_argument("--headless=new")
             opts.add_argument("--disable-gpu")
+            opts.add_argument("--disable-extensions")
+            opts.add_argument("--disable-component-extensions-with-background-pages")
+            opts.add_argument("--renderer-process-limit=2")
 
         if is_chrome:
             opts.add_argument(

@@ -1,6 +1,13 @@
 let lastLogSeq = 0;
 let currentState = null;
 let settingsDirty = false;
+let lastDashboardSig = "";
+let lastTasksSig = "";
+let lastAccountsSig = "";
+let isCreatingAccount = false;
+let editingAccountId = null;
+let pollTimerId = null;
+let isPolling = false;
 
 const VIEW_TITLES = {
   dashboard: "总览看板",
@@ -52,6 +59,10 @@ function renderDashboard(state) {
   const snap = state.snapshot;
   const st = state.daily_status || {};
   const acc = state.active_account || {};
+
+  const sig = JSON.stringify({ snap, st, acc });
+  if (sig === lastDashboardSig) return;
+  lastDashboardSig = sig;
 
   document.getElementById("sidebarAccName").textContent = (snap && snap.account_name) || acc.name || "未命名";
   document.getElementById("sidebarAccEmail").textContent = acc.email || acc.id || "";
@@ -173,6 +184,17 @@ function renderDashboard(state) {
 
 function renderTaskDetails(state) {
   const snap = state.snapshot;
+  const sig = JSON.stringify(
+    snap
+      ? {
+          ds: snap.daily_set_cards,
+          ed: snap.earn_daily_cards,
+          pc: snap.punch_cards,
+        }
+      : null
+  );
+  if (sig === lastTasksSig) return;
+  lastTasksSig = sig;
   const renderList = (elId, items, emptyText) => {
     const el = document.getElementById(elId);
     if (!snap) {
@@ -217,13 +239,20 @@ function renderTaskDetails(state) {
 function renderAccounts(state) {
   const accounts = state.accounts || [];
   const activeId = state.config.active_account_id;
+  const sig = JSON.stringify({ accounts, activeId });
+  if (sig === lastAccountsSig) return;
+  lastAccountsSig = sig;
 
   const sel = document.getElementById("topbarAccountSelect");
-  const prevVal = sel.value;
-  sel.innerHTML = accounts
-    .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.email || a.id)})</option>`)
-    .join("");
-  sel.value = activeId || prevVal;
+  if (document.activeElement !== sel) {
+    const prevVal = sel.value;
+    sel.innerHTML = accounts
+      .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.email || a.id)})</option>`)
+      .join("");
+    sel.value = activeId || prevVal;
+  } else {
+    lastAccountsSig = "";
+  }
 
   const list = document.getElementById("accountsList");
   list.innerHTML = accounts
@@ -236,23 +265,28 @@ function renderAccounts(state) {
       const oauthBadge = a.oauth_ready
         ? `<span class="badge badge-done">移动OAuth已授权</span>`
         : `<span class="badge badge-off">首次待授权</span>`;
+      const loginBadge = a.logging_in
+        ? `<span class="badge badge-pending">正在 Edge 中登录（切换完成后请手动关闭浏览器）</span>`
+        : "";
+      const detectedText = a.detected_name ? ` · 真实登录名: ${escapeHtml(a.detected_name)}` : "";
       return `
         <div class="account-card ${isAct ? "active" : ""}">
           <div>
             <div class="task-row-title">${escapeHtml(a.name)} · ${escapeHtml(a.email || "未填邮箱")}</div>
             <div class="task-row-meta">
-              积分: ${st.points || 0} · 连胜: ${st.streak || 0} 天 · 配置目录: ${escapeHtml(a.profile_dir)}
+              积分: ${st.points || 0} · 连胜: ${st.streak || 0} 天${detectedText} · 配置目录: ${escapeHtml(a.profile_dir)}
             </div>
-            <div class="btn-group" style="margin-top:6px;">${doneBadge}${oauthBadge}</div>
+            <div class="btn-group" style="margin-top:6px;">${doneBadge}${oauthBadge}${loginBadge}</div>
           </div>
           <div class="btn-group">
             <label class="check-item" title="参与每日定时自动执行">
-              <input type="checkbox" ${a.enabled !== false ? "checked" : ""} onchange="toggleAccountEnabled('${a.id}', this.checked)" />
+              <input type="checkbox" ${a.enabled !== false ? "checked" : ""} onchange="toggleAccountEnabled('${escapeHtml(a.id)}', this.checked)" />
               <span>定时启用</span>
             </label>
-            <button class="btn btn-sm btn-secondary" onclick="switchAccount('${a.id}')">${isAct ? "当前视图" : "切换"}</button>
-            <button class="btn btn-sm btn-primary" onclick="loginAccount('${a.id}')">打开Edge登录</button>
-            <button class="btn btn-sm btn-ghost" onclick="deleteAccount('${a.id}')">移除</button>
+            <button class="btn btn-sm btn-secondary" onclick="switchAccount('${escapeHtml(a.id)}')">${isAct ? "当前视图" : "切换"}</button>
+            <button class="btn btn-sm btn-secondary" onclick="openEditAccountModal('${escapeHtml(a.id)}')">编辑</button>
+            <button class="btn btn-sm btn-primary" onclick="loginAccount('${escapeHtml(a.id)}')">打开Edge登录</button>
+            <button class="btn btn-sm btn-ghost" onclick="deleteAccount('${escapeHtml(a.id)}')">移除</button>
           </div>
         </div>
       `;
@@ -261,13 +295,21 @@ function renderAccounts(state) {
 }
 
 function renderSettings(state) {
-  if (settingsDirty) return;
   const cfg = state.config;
   const s = cfg.schedule || {};
   const t = cfg.tasks || {};
   const b = cfg.browser || {};
   const u = cfg.ui || {};
   const sysInfo = state.system || {};
+
+  // Always keep instant-save switches synced
+  document.getElementById("cfgStartup").checked = Boolean(sysInfo.startup_autostart);
+  document.getElementById("cfgMinToTray").checked = Boolean(u.minimize_to_tray);
+  document.getElementById("winTaskDesc").textContent = sysInfo.win_task_installed
+    ? `已安装计划任务 [MicrosoftRewards_DesktopAuto]，每日 ${s.time || "08:30"} 自动检查`
+    : "尚未安装系统计划任务，开启后即使关闭软件也能到点后台静默执行";
+
+  if (settingsDirty) return;
 
   document.getElementById("cfgSchedEnabled").checked = Boolean(s.enabled);
   document.getElementById("cfgSchedTime").value = s.time || "08:30";
@@ -282,12 +324,6 @@ function renderSettings(state) {
   document.getElementById("tskEdge").checked = Boolean(t.edge_browse);
   document.getElementById("tskSearch").checked = Boolean(t.bing_search);
   document.getElementById("tskClaim").checked = Boolean(t.auto_claim);
-
-  document.getElementById("cfgStartup").checked = Boolean(sysInfo.startup_autostart);
-  document.getElementById("cfgMinToTray").checked = Boolean(u.minimize_to_tray);
-  document.getElementById("winTaskDesc").textContent = sysInfo.win_task_installed
-    ? `已安装计划任务 [MicrosoftRewards_DesktopAuto]，每日 ${s.time || "08:30"} 自动检查`
-    : "尚未安装系统计划任务，开启后即使关闭软件也能到点后台静默执行";
 }
 
 function appendLogs(logs) {
@@ -360,6 +396,9 @@ async function switchAccount(id) {
   const bridge = api();
   if (!bridge) return;
   await bridge.switch_account(id);
+  lastAccountsSig = "";
+  lastDashboardSig = "";
+  lastTasksSig = "";
   await pollState();
 }
 
@@ -368,21 +407,34 @@ async function loginAccount(id) {
   if (!bridge) return;
   const res = await bridge.login_account(id);
   if (!res.ok) showToast(res.message || "无法打开登录窗口");
-  else showToast("已打开 Edge 登录窗口，请在浏览器中完成登录");
+  else showToast(res.message || "Edge 登录窗口已打开，切换完成后请手动关闭");
+  lastAccountsSig = "";
+  await pollState();
 }
 
 async function toggleAccountEnabled(id, enabled) {
   const bridge = api();
-  if (bridge) await bridge.toggle_account_enabled(id, enabled);
+  if (bridge) {
+    await bridge.toggle_account_enabled(id, enabled);
+    lastAccountsSig = "";
+  }
 }
 
 async function deleteAccount(id) {
   const bridge = api();
   if (!bridge) return;
+  const acc = (currentState && currentState.accounts || []).find((a) => a.id === id);
+  const label = acc ? `${acc.name} (${acc.email || acc.id})` : id;
+  if (!window.confirm(`确定要从列表中移除账号【${label}】吗？（本地浏览器缓存目录不会被误删）`)) {
+    return;
+  }
   const res = await bridge.delete_account(id);
   if (!res.ok) showToast(res.message || "删除失败");
   else {
     showToast("已移除账号");
+    lastAccountsSig = "";
+    lastDashboardSig = "";
+    lastTasksSig = "";
     await pollState();
   }
 }
@@ -407,25 +459,70 @@ function closeAddAccountModal() {
   document.getElementById("addAccountModal").classList.add("hidden");
 }
 
+function openEditAccountModal(id) {
+  const acc = ((currentState && currentState.accounts) || []).find((a) => a.id === id);
+  if (!acc) return;
+  editingAccountId = id;
+  document.getElementById("editAccName").value = acc.name || "";
+  document.getElementById("editAccEmail").value = acc.email || "";
+  document.getElementById("editAccountModal").classList.remove("hidden");
+}
+
+function closeEditAccountModal() {
+  editingAccountId = null;
+  document.getElementById("editAccountModal").classList.add("hidden");
+}
+
+async function saveEditedAccount() {
+  const bridge = api();
+  if (!bridge || !editingAccountId) return;
+  const name = document.getElementById("editAccName").value.trim();
+  const email = document.getElementById("editAccEmail").value.trim();
+  const res = await bridge.update_account(editingAccountId, name, email);
+  if (!res || !res.ok) {
+    showToast((res && res.message) || "保存失败");
+    return;
+  }
+  showToast("账号信息已更新");
+  lastAccountsSig = "";
+  lastDashboardSig = "";
+  closeEditAccountModal();
+  await pollState();
+}
+
 async function handleCreateAccount(name, email, alsoLogin) {
   const bridge = api();
   if (!bridge) {
     showToast("正在连接桌面引擎，请稍后重试");
     return false;
   }
+  if (isCreatingAccount) return false;
   if (!email && !name) {
     showToast("请填写账号备注或邮箱");
     return false;
   }
-  if (alsoLogin) {
-    const res = await bridge.add_and_login_account(name || email, email);
-    showToast(res.ok ? "已创建账号并打开独立 Edge 登录窗口" : (res.message || "打开登录失败"));
-  } else {
-    await bridge.add_account(name || email, email);
-    showToast("账号已添加，可随时点击「登录账号」");
+  isCreatingAccount = true;
+  try {
+    const res = alsoLogin
+      ? await bridge.add_and_login_account(name || email, email)
+      : await bridge.add_account(name || email, email);
+    if (!res || !res.ok) {
+      showToast((res && res.message) || "新增账号失败");
+      return false;
+    }
+    showToast(
+      alsoLogin
+        ? "已创建账号并打开独立 Edge 窗口（窗口不会自动关闭，请登录后手动关闭）"
+        : "账号已添加，可随时点击「登录账号」"
+    );
+    lastAccountsSig = "";
+    lastDashboardSig = "";
+    lastTasksSig = "";
+    await pollState();
+    return true;
+  } finally {
+    isCreatingAccount = false;
   }
-  await pollState();
-  return true;
 }
 
 function bindEvents() {
@@ -521,8 +618,25 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("btnCloseEditModal").addEventListener("click", closeEditAccountModal);
+  document.getElementById("btnCancelEditModal").addEventListener("click", closeEditAccountModal);
+  document.getElementById("btnSaveEditModal").addEventListener("click", saveEditedAccount);
+  document.getElementById("editAccountModal").addEventListener("click", (e) => {
+    if (e.target.id === "editAccountModal") closeEditAccountModal();
+  });
+
   document.querySelectorAll("#view-settings input, #view-settings select").forEach((el) => {
+    if (el.id === "cfgStartup" || el.id === "cfgMinToTray") return;
     el.addEventListener("change", () => { settingsDirty = true; });
+  });
+
+  document.getElementById("cfgMinToTray").addEventListener("change", async (e) => {
+    const checked = e.target.checked;
+    const res = await api().save_settings({ ui: { minimize_to_tray: checked } });
+    if (res && res.ok) {
+      showToast(checked ? "已开启：关闭窗口时最小化到托盘" : "已关闭：点击 × 将直接退出程序");
+      await pollState();
+    }
   });
 
   document.getElementById("btnSaveSettings").addEventListener("click", async () => {
@@ -599,11 +713,28 @@ function bindEvents() {
 }
 
 let pollingStarted = false;
+function scheduleNextPoll() {
+  if (pollTimerId) clearTimeout(pollTimerId);
+  const running = Boolean(currentState && currentState.progress && currentState.progress.running);
+  pollTimerId = setTimeout(async () => {
+    if (!isPolling) {
+      isPolling = true;
+      try {
+        await pollState();
+      } finally {
+        isPolling = false;
+      }
+    }
+    scheduleNextPoll();
+  }, running ? 1200 : 4000);
+}
+
 function startApiPolling() {
   if (pollingStarted || !api()) return;
   pollingStarted = true;
-  pollState();
-  setInterval(pollState, 1200);
+  pollState().finally(() => {
+    scheduleNextPoll();
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {

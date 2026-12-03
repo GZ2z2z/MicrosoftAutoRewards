@@ -46,20 +46,26 @@ class DesktopBridge:
         cfg = load_config()
         active_id = cfg.get("active_account_id", "")
         accounts_view: List[Dict[str, Any]] = []
+        active_snapshot: Optional[Dict[str, Any]] = None
         for acc in cfg.get("accounts") or []:
             aid = acc["id"]
             prof_dir = resolve_profile_dir(acc)
             oauth_exists = get_mobile_oauth_file(aid, prof_dir).exists()
             st = load_account_status(aid)
+            cached_snap = load_cached_snapshot(aid)
+            if aid == active_id:
+                active_snapshot = cached_snap
             accounts_view.append(
                 {
                     **acc,
                     "oauth_ready": oauth_exists,
                     "daily_status": st,
+                    "logging_in": orchestrator.is_account_logging_in(aid),
+                    "detected_name": (cached_snap.get("account_name", "") if cached_snap else ""),
                 }
             )
 
-        snapshot = load_cached_snapshot(active_id) if active_id else None
+        snapshot = active_snapshot if active_id else None
         status = load_account_status(active_id) if active_id else {}
 
         return {
@@ -123,10 +129,15 @@ class DesktopBridge:
     def login_account(self, account_id: Optional[str] = None) -> Dict[str, Any]:
         target = account_id or load_config().get("active_account_id")
         ok = orchestrator.login_account(target)
-        return {"ok": ok, "message": "" if ok else "无法打开 Edge 登录窗口"}
+        return {
+            "ok": ok,
+            "message": "Edge 登录窗口已保持打开，切换完成后请手动关闭" if ok else "无法打开 Edge 登录窗口",
+        }
 
     def add_and_login_account(self, name: str, email: str) -> Dict[str, Any]:
         created = self.add_account(name, email)
+        if not created.get("ok"):
+            return created
         acc = created.get("account") or {}
         ok = orchestrator.login_account(acc.get("id"))
         return {"ok": ok, "account": acc, "message": "" if ok else "账号已创建，但打开 Edge 失败"}
@@ -137,9 +148,20 @@ class DesktopBridge:
         return {"ok": True, "config": cfg}
 
     def add_account(self, name: str, email: str) -> Dict[str, Any]:
+        clean_name = (name or "").strip()
+        clean_email = (email or "").strip()
+        if not clean_name and not clean_email:
+            return {"ok": False, "message": "请填写账号备注或微软邮箱"}
+
         cfg = load_config()
         accounts = cfg.get("accounts") or []
-        base_id = sanitize_account_id(email or name)
+        if clean_email:
+            lower_email = clean_email.lower()
+            for existing_acc in accounts:
+                if (existing_acc.get("email") or "").strip().lower() == lower_email:
+                    return {"ok": False, "message": "该邮箱账号已存在，请直接在账号列表中操作"}
+
+        base_id = sanitize_account_id(clean_email or clean_name)
         acc_id = base_id
         existing = {a["id"] for a in accounts}
         idx = 2
@@ -151,8 +173,8 @@ class DesktopBridge:
         (PROFILES_DIR / acc_id).mkdir(parents=True, exist_ok=True)
         new_acc = {
             "id": acc_id,
-            "name": (name or email or acc_id).strip(),
-            "email": (email or "").strip(),
+            "name": clean_name or clean_email or acc_id,
+            "email": clean_email,
             "profile_dir": prof_rel,
             "enabled": True,
         }
@@ -162,6 +184,35 @@ class DesktopBridge:
         save_config(cfg)
         logger.success(f"已新增账号: {new_acc['name']} ({new_acc['email']})", "account")
         return {"ok": True, "account": new_acc}
+
+    def update_account(self, account_id: str, name: str, email: str) -> Dict[str, Any]:
+        clean_name = (name or "").strip()
+        clean_email = (email or "").strip()
+        if not clean_name and not clean_email:
+            return {"ok": False, "message": "备注名和邮箱不能同时为空"}
+
+        cfg = load_config()
+        accounts = cfg.get("accounts") or []
+        if clean_email:
+            lower_email = clean_email.lower()
+            for other in accounts:
+                if other["id"] != account_id and (other.get("email") or "").strip().lower() == lower_email:
+                    return {"ok": False, "message": "已有其他配置使用了该邮箱"}
+
+        target_acc = None
+        for a in accounts:
+            if a["id"] == account_id:
+                if clean_name:
+                    a["name"] = clean_name
+                a["email"] = clean_email
+                target_acc = a
+                break
+        if not target_acc:
+            return {"ok": False, "message": "未找到目标账号"}
+
+        save_config(cfg)
+        logger.success(f"已更新账号信息: {target_acc['name']} ({target_acc['email']})", "account")
+        return {"ok": True, "account": target_acc}
 
     def toggle_account_enabled(self, account_id: str, enabled: bool) -> Dict[str, Any]:
         cfg = load_config()

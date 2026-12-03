@@ -66,6 +66,28 @@ class RewardsInspector:
         else:
             time.sleep(1.0)
 
+        # Ensure "活动" section is expanded if it has a collapse toggle
+        try:
+            toggled = self.driver.execute_script(
+                r"""
+                const h2s = Array.from(document.querySelectorAll('h2'));
+                const actH2 = h2s.find(h => {
+                    const t = (h.innerText || '').trim();
+                    return t.startsWith('活动') || t.toLowerCase().startsWith('activities');
+                });
+                if (actH2) {
+                    const headerBar = actH2.closest('div');
+                    const toggleBtn = headerBar ? headerBar.querySelector('button[aria-expanded="false"]') : null;
+                    if (toggleBtn) { toggleBtn.click(); return true; }
+                }
+                return false;
+                """
+            )
+            if toggled:
+                time.sleep(0.6)
+        except Exception:
+            pass
+
         simulate_scroll(self.driver, steps=2)
 
         raw = self.driver.execute_script(
@@ -138,14 +160,14 @@ class RewardsInspector:
             }
 
             // 5. Activity tiles under "活动" section
-            for (const b of btns) {
-                if (b.tagName !== 'BUTTON') continue;
+            const tileEls = Array.from(document.querySelectorAll('button, div[role="button"], a'));
+            for (const b of tileEls) {
                 const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
-                if (t.length > 80) continue;
+                if (!t || t.length > 80) continue;
 
                 // 必应 搜索: 1/1 4
-                let m = t.match(/^必应\s*搜索[:：]\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/);
-                if (m) {
+                let m = t.match(/^必应\s*搜索[:：]?\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/);
+                if (m && !result.activities.bingSearch) {
                     result.activities.bingSearch = {
                         current: parseInt(m[1], 10),
                         target: parseInt(m[2], 10),
@@ -154,8 +176,8 @@ class RewardsInspector:
                     continue;
                 }
                 // 每日活动 活动: 3/3 4
-                m = t.match(/^每日活动\s*活动[:：]\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/);
-                if (m) {
+                m = t.match(/^每日活动\s*活动[:：]?\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/);
+                if (m && !result.activities.dailySet) {
                     result.activities.dailySet = {
                         current: parseInt(m[1], 10),
                         target: parseInt(m[2], 10),
@@ -164,8 +186,8 @@ class RewardsInspector:
                     continue;
                 }
                 // Microsoft Edge 分钟: 30/30 1
-                m = t.match(/^Microsoft Edge\s*(?:分钟|min(?:utes)?)[:：]\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/i);
-                if (m) {
+                m = t.match(/^Microsoft Edge\s*(?:分钟|min(?:utes)?)[:：]?\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/i);
+                if (m && !result.activities.edgeBrowse) {
                     result.activities.edgeBrowse = {
                         current: parseInt(m[1], 10),
                         target: parseInt(m[2], 10),
@@ -174,8 +196,8 @@ class RewardsInspector:
                     continue;
                 }
                 // 移动应用 签到: 1/1 5
-                m = t.match(/^移动应用\s*(?:签到|check-?in)[:：]\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/i);
-                if (m) {
+                m = t.match(/^移动应用\s*(?:签到|check-?in)[:：]?\s*(\d+)\s*\/\s*(\d+)(?:\s+(\d+))?/i);
+                if (m && !result.activities.mobileApp) {
                     result.activities.mobileApp = {
                         current: parseInt(m[1], 10),
                         target: parseInt(m[2], 10),
@@ -514,6 +536,16 @@ class RewardsInspector:
             except Exception:
                 time.sleep(1.0)
         return None
+
+    def get_edge_browse_tile(self) -> Optional[Dict[str, Any]]:
+        """Read Edge 30-min browsing tile from /dashboard, falling back to /earn streakTiles."""
+        dash = self._parse_dashboard()
+        tile = (dash.get("activities") or {}).get("edgeBrowse")
+        if tile:
+            return tile
+        earn_bundle = self._parse_earn_page(include_search_breakdown=False)
+        earn = earn_bundle.get("earn") or {}
+        return (earn.get("streakTiles") or {}).get("edgeBrowse")
 
     def get_search_status_only(self) -> SearchStatus:
         """Fast helper for BingSearcher to check real live search points."""

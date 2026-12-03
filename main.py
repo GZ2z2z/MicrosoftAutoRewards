@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -111,17 +112,17 @@ def launch_desktop_app(start_minimized: bool = False):
     tray = TrayManager(on_show=show_window, on_run_all=run_all_from_tray, on_quit=quit_app)
 
     def on_closing():
-        if quitting["flag"]:
-            return True
-        cfg = load_config()
-        if (cfg.get("ui") or {}).get("minimize_to_tray", True):
-            try:
-                window.hide()
-            except Exception:
-                pass
-            return False  # Cancel close -> minimize to tray
+        if not quitting["flag"]:
+            cfg = load_config()
+            if (cfg.get("ui") or {}).get("minimize_to_tray", True):
+                try:
+                    window.hide()
+                except Exception:
+                    pass
+                return False  # Cancel close -> minimize to tray
         quitting["flag"] = True
         scheduler_daemon.stop()
+        orchestrator.request_stop()
         tray.stop()
         return True
 
@@ -133,6 +134,9 @@ def launch_desktop_app(start_minimized: bool = False):
         logger.info("Microsoft Rewards 桌面助手已就绪。", "system")
 
     webview.start(on_started, debug=False)
+    scheduler_daemon.stop()
+    tray.stop()
+    os._exit(0)
 
 
 def main():

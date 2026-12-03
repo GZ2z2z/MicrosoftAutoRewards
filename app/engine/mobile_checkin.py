@@ -214,21 +214,99 @@ def _fetch_dapi_me(access_token: str) -> Dict[str, Any]:
     return {}
 
 
-def run_mobile_checkin(driver, inspector: RewardsInspector, account: Dict[str, Any], stop_event=None) -> Dict[str, Any]:
+def _run_read_to_earn_http(resp_obj: Dict[str, Any], headers: Dict[str, str], country: str, stop_event=None) -> bool:
+    """Execute Read-to-Earn promotions via lightweight pure HTTP requests."""
+    checked = True
+    try:
+        promos = resp_obj.get("promotions") or []
+        for p in promos:
+            attrs = p.get("attributes") or {}
+            offer_id = attrs.get("offerid", "")
+            if "readarticle" in offer_id.lower() and str(attrs.get("complete", "")).lower() != "true":
+                logger.info(f"检测到移动阅读赚积分任务 ({offer_id})，尝试自动完成...", "mobile")
+                for _ in range(10):
+                    if stop_event and stop_event.is_set():
+                        break
+                    r_art = requests.post(
+                        DAPI_ACTIVITIES,
+                        headers=headers,
+                        json={
+                            "amount": 1,
+                            "country": country,
+                            "id": str(uuid.uuid4()),
+                            "type": 101,
+                            "attributes": {"offerid": offer_id},
+                        },
+                        timeout=15,
+                    )
+                    if r_art.status_code not in (200, 201):
+                        break
+                    try:
+                        act_p = ((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0)
+                        if not act_p:
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.8)
+    except Exception:
+        checked = False
+    return checked
+
+
+def run_mobile_checkin(
+    driver,
+    inspector: RewardsInspector,
+    account: Dict[str, Any],
+    stop_event=None,
+    pre_tile: Optional[Dict[str, Any]] = None,
+    skip_read_to_earn: bool = False,
+) -> Dict[str, Any]:
     """
     Check dashboard status for 移动应用 (签到: 0/1 -> 1/1).
     If incomplete, execute mobile check-in via Microsoft Rewards DAPI and verify on /dashboard.
     """
     logger.info("正在检查【移动应用每日签到】状态...", "mobile")
-    dash = inspector._parse_dashboard()
-    mob_tile = (dash.get("activities") or {}).get("mobileApp")
+    if pre_tile is not None:
+        mob_tile = pre_tile if pre_tile.get("target") else None
+    else:
+        dash = inspector._parse_dashboard()
+        mob_tile = (dash.get("activities") or {}).get("mobileApp")
 
     if mob_tile and mob_tile["current"] >= mob_tile["target"]:
+        if skip_read_to_earn:
+            logger.success(
+                f"今日移动应用签到与阅读任务已完成 ({mob_tile['current']}/{mob_tile['target']})，跳过。",
+                "mobile",
+            )
+            return {
+                "available": True,
+                "completed": True,
+                "skipped": True,
+                "read_to_earn_checked": False,
+                "current": mob_tile["current"],
+                "target": mob_tile["target"],
+            }
+        # Only run lightweight HTTP Read-to-Earn check without re-posting check-in or reloading /dashboard
+        read_checked = False
+        token = ensure_access_token(driver, account)
+        if token:
+            me_data = _fetch_dapi_me(token)
+            resp_obj = me_data.get("response") or me_data
+            profile = resp_obj.get("profile") or {}
+            country = (profile.get("attributes") or {}).get("country") or resp_obj.get("country") or "cn"
+            read_checked = _run_read_to_earn_http(resp_obj, _build_mobile_headers(token, country), country, stop_event)
         logger.success(
-            f"今日移动应用签到已完成 ({mob_tile['current']}/{mob_tile['target']})，跳过。",
+            f"今日移动应用签到已完成 ({mob_tile['current']}/{mob_tile['target']})，已跳过重复签到。",
             "mobile",
         )
-        return {"available": True, "completed": True, "skipped": True, "current": mob_tile["current"], "target": mob_tile["target"]}
+        return {
+            "available": True,
+            "completed": True,
+            "skipped": True,
+            "read_to_earn_checked": read_checked,
+            "current": mob_tile["current"],
+            "target": mob_tile["target"],
+        }
 
     if not mob_tile:
         logger.info("当前账号仪表盘未展示【移动应用】打卡卡片，尝试查询 DAPI 状态...", "mobile")
@@ -236,7 +314,7 @@ def run_mobile_checkin(driver, inspector: RewardsInspector, account: Dict[str, A
     token = ensure_access_token(driver, account)
     if not token:
         logger.warn("未获取到移动应用 OAuth Token，本次无法执行移动应用自动签到。", "mobile")
-        return {"available": bool(mob_tile), "completed": False, "error": "no_oauth_token"}
+        return {"available": bool(mob_tile), "completed": False, "read_to_earn_checked": False, "error": "no_oauth_token"}
 
     me_data = _fetch_dapi_me(token)
     resp_obj = me_data.get("response") or me_data
@@ -319,39 +397,9 @@ def run_mobile_checkin(driver, inspector: RewardsInspector, account: Dict[str, A
         logger.warn(f"DAPI 签到请求异常: {e}", "mobile")
 
     # Also check if Read-to-Earn promotions exist in /dapi/me (up to 10 articles / 30 pts)
-    try:
-        promos = resp_obj.get("promotions") or []
-        for p in promos:
-            attrs = p.get("attributes") or {}
-            offer_id = attrs.get("offerid", "")
-            if "readarticle" in offer_id.lower() and str(attrs.get("complete", "")).lower() != "true":
-                logger.info(f"检测到移动阅读赚积分任务 ({offer_id})，尝试自动完成...", "mobile")
-                for _ in range(10):
-                    if stop_event and stop_event.is_set():
-                        break
-                    r_art = requests.post(
-                        DAPI_ACTIVITIES,
-                        headers=headers,
-                        json={
-                            "amount": 1,
-                            "country": country,
-                            "id": str(uuid.uuid4()),
-                            "type": 101,
-                            "attributes": {"offerid": offer_id},
-                        },
-                        timeout=15,
-                    )
-                    if r_art.status_code not in (200, 201):
-                        break
-                    try:
-                        act_p = ((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0)
-                        if not act_p:
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(1.0)
-    except Exception:
-        pass
+    read_checked = True
+    if not skip_read_to_earn:
+        read_checked = _run_read_to_earn_http(resp_obj, headers, country, stop_event)
 
     # Check DAPI Gamification_Sapphire_DailyCheckIn_Promotion status
     sapphire_done_today = False
@@ -397,6 +445,13 @@ def run_mobile_checkin(driver, inspector: RewardsInspector, account: Dict[str, A
             "target": verify_tile["target"],
             "api_ok": checkin_ok,
             "sapphire_done": sapphire_done_today,
+            "read_to_earn_checked": read_checked,
         }
 
-    return {"available": False, "completed": checkin_ok, "api_ok": checkin_ok, "sapphire_done": sapphire_done_today}
+    return {
+        "available": False,
+        "completed": checkin_ok,
+        "api_ok": checkin_ok,
+        "sapphire_done": sapphire_done_today,
+        "read_to_earn_checked": read_checked,
+    }

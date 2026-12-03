@@ -33,6 +33,8 @@ def _quick_network_ok(timeout: float = 4.0) -> bool:
 
 
 def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = False) -> bool:
+    if orchestrator.is_account_logging_in(account_id):
+        return False
     if force:
         return True
     if is_account_completed_today(account_id):
@@ -77,6 +79,9 @@ def run_scheduled_cycle(force: bool = False, quiet_when_idle: bool = False) -> i
         if orchestrator.is_running:
             logger.info("已有任务在执行中，跳过本轮定时触发。", "scheduler")
             break
+        if orchestrator.is_account_logging_in(acc["id"]):
+            logger.info(f"账号 【{acc.get('email', acc['id'])}】 正在手动登录，跳过本轮定时触发。", "scheduler")
+            continue
         logger.info(f"定时调度触发账号 【{acc.get('email', acc['id'])}】 自动打卡...", "scheduler")
         orchestrator.run_pipeline(account_id=acc["id"], silent=True)
 

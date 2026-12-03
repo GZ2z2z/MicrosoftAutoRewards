@@ -13,21 +13,22 @@
 
 - **现代桌面端界面与系统托盘**
   - 基于 `pywebview` 构建 Fluent UI 桌面控制面板，支持积分趋势概览、模块进度追踪、实时日志流与单实例防重复打开保护。
-  - 最小化后自动常驻 Windows 系统托盘，支持从托盘菜单直接一键执行或呼出主窗口。
-- **多账号隔离与可视化登录引导**
-  - 顶部内置 **「+ 新增账号」** 与 **「登录账号」** 按钮，一键打开该账号专属的独立 Edge Profile 窗口完成微软账号登录，各账号 Cookie、配置与积分状态完全隔离（`profiles/`）。
+  - 支持即时生效的「最小化到系统托盘」开关：开启时最小化常驻右下角托盘，取消勾选后点击右上角 `×` 立即完全退出程序。
+- **多账号隔离与安全登录引导**
+  - 顶部内置 **「+ 新增账号」** 与 **「登录账号」** 按钮，支持备注/邮箱编辑、重复邮箱校验及真实登录名展示，每个账号使用独立隔离的 Edge Profile（`profiles/`）。
+  - 手动打开 Edge 登录窗口切换账号期间，后台定时调度器会自动跳过该账号并锁定保护浏览器窗口，**在你手动关闭 Edge 之前绝不会自动强关窗口**。
 - **动态上限 Bing 搜索**
   - 自动探测账户实时搜索积分上限（如 `15` / `60` / `90` 分）与当前缺口，仅按剩余所需次数执行搜索，完成即止，避免无效请求与风控风险。
 - **移动端 App 每日签到（Mobile Check-In）**
-  - 集成微软 OAuth2 授权与移动端 DAPI 打卡接口（`Gamification_Sapphire_DailyCheckIn` / App Daily Check-In），支持多账号独立移动端凭据持久化。
+  - 集成微软 OAuth2 授权与移动端 DAPI 打卡接口（`Gamification_Sapphire_DailyCheckIn` / App Daily Check-In），支持多账号独立移动端凭据持久化（`mobile_oauth.json`）。
 - **`/earn` 任务智能识别与防卡死过滤**
   - 自动处理 Daily Set 每日任务集、常规活动卡片及多阶段 Punchcard，自动过滤纯推广横幅卡片。
   - 智能识别并跳过不可自动化的子任务（如“条款和条件”“设定奖励目标”“搜索 7 天”“立即安装”），避免流程卡死；内置 Quiz 问答与点击类任务自动求解器。
-- **待领积分自动领取 & Edge 浏览任务**
-  - 自动扫描并领取当前账户中所有可执行的一键领取（Auto-Claim）活动积分，并支持 Edge 浏览时长积分获取（已精简移除冗余且高失败率的视觉搜索模块）。
-- **真正无感的后台定时执行**
-  - 驱动层启用 `CREATE_NO_WINDOW` 抑制控制台黑框，支持 `headless` 无头执行。
-  - 在设置中开启定时任务后，程序会自动同步注册 **隐藏模式的 Windows 计划任务**（`MicrosoftRewards_DesktopAuto`），即使完全关闭主界面也能在后台按时静默运行且不弹出浏览器或黑框。
+- **待领积分自动领取 & Edge 30 分钟浏览**
+  - 支持 `/dashboard` 与 `/earn` 双数据源识别 Edge 30 分钟浏览卡片；采用两阶段执行策略：快速任务全部无头轻量完成，仅当 Edge 30 分钟浏览仍未满额时短暂切换为移出屏幕外且带 `WS_EX_NOACTIVATE` 防抢焦点的静音 `background_window` 挂满时长（已精简移除冗余且高失败率的视觉搜索模块）。
+- **低资源占用与真正无感的后台定时**
+  - 使用原生 `schtasks` 缓存查询（60s TTL）与纯 `psutil` 进程锁检测消除待机开销，配合自适应 UI 轮询（空闲 `4000ms` / 运行 `1200ms`）、DOM 签名对比及起始快照零浪费跳过已达标模块。
+  - 驱动层启用 `CREATE_NO_WINDOW` 抑制黑框；设置定时后自动注册 **隐藏模式的 Windows 计划任务**（`MicrosoftRewards_DesktopAuto`），即使关闭主界面也能后台按时静默执行。
 
 ---
 
@@ -75,8 +76,15 @@ python main.py --silent-run
 # 环境与配置冒烟校验（输出 JSON 后退出）
 python main.py --dry-check
 
-# 对指定账号执行 CLI 检测或流水线（mode: inspect | run）
-python main.py --cli-test --account default --mode inspect
+# 对指定账号执行 CLI 实时状态检测
+python main.py --cli-inspect default
+
+# 对指定账号执行 CLI 全套任务（或通过 --modules 指定模块，逗号分隔）
+python main.py --cli-run default
+python main.py --cli-run default --modules daily_set,bing_search
+
+# 打开 Edge 登录指定账号
+python main.py --cli-login default
 ```
 
 #### 4. 打包单文件 `.exe`
@@ -120,6 +128,21 @@ Microsoft_rewards/
 │       └── web/                 # Fluent UI 前端静态资源 (index.html / app.js / styles.css)
 └── data/ & profiles/ & logs/    # 运行期本地产生（已纳入 .gitignore，不会提交至仓库）
 ```
+
+---
+
+## 换机迁移说明
+
+如果需要把正在使用的桌面版迁移到另一台 Windows 电脑，请注意 **浏览器 Cookie 与应用配置的区别**：
+
+1. **可以完整带走的部分**：
+   - 将原目录的 `MicrosoftRewardsDesktop.exe` 与 `data/` 文件夹复制到新电脑同一目录下，即可保留**多账号列表、备注、定时设置与历史状态记录**。
+   - 保留 `profiles/<账号ID>/mobile_oauth.json` 文件时，**移动端 App 签到的 OAuth Refresh Token 也能直接沿用**。
+2. **无法跨电脑直接免登的部分（Edge Cookies）**：
+   - 由于微软 Edge / Chromium 在 Windows 上会使用绑定本机硬件与当前 Windows 用户凭据的 **Windows DPAPI** 加密保存 `Cookies`，因此直接把 `profiles/` 复制到另一台电脑后，新电脑的 Edge **无法解密原电脑的浏览器登录态**（`logs/` 日志文件夹也无需复制）。
+3. **换机后推荐步骤（仅需 2 步）**：
+   - 复制 `MicrosoftRewardsDesktop.exe` 与 `data/`（可选保留 `profiles/<账号ID>/mobile_oauth.json`）到新电脑。
+   - 在新电脑运行程序，对每个账号点一次 **「打开Edge登录」** 重新登录微软账号（完成后手动关掉 Edge），再到 **「定时与设置」** 点击一次保存以重新注册新电脑的 Windows 计划任务即可。
 
 ---
 
