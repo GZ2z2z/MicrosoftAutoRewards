@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Microsoft Rewards 桌面助手</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="light">
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <circle cx="12" cy="12" r="9" fill="#FFC424"/>
+            <path d="M12 6.2L13.7 10.3L17.8 12L13.7 13.7L12 17.8L10.3 13.7L6.2 12L10.3 10.3L12 6.2Z" fill="#FFFFFF"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Rewards 助手</div>
+          <div class="brand-sub">Desktop Automation</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">◫</span><span>总览看板</span>
+        </button>
+        <button class="nav-item" data-view="tasks">
+          <span class="nav-icon">☑</span><span>任务明细</span>
+        </button>
+        <button class="nav-item" data-view="accounts">
+          <span class="nav-icon">◉</span><span>账号管理</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙</span><span>定时与设置</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <span class="nav-icon">▤</span><span>实时日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="account-pill clickable" id="sidebarAccountPill" title="点击管理或新增账号">
+          <div class="avatar-dot" id="sidebarAvatar">R</div>
+          <div class="account-pill-meta">
+            <div class="account-pill-name" id="sidebarAccName">加载中...</div>
+            <div class="account-pill-email" id="sidebarAccEmail">点击新增 / 切换账号</div>
+          </div>
+        </div>
+        <button class="theme-toggle" id="themeToggleBtn" title="切换深浅色主题">
+          <span id="themeToggleIcon">☾</span>
+          <span id="themeToggleText">深色模式</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="pageTitle">总览看板</h1>
+          <span class="status-chip" id="globalStatusChip">就绪</span>
+        </div>
+        <div class="topbar-actions">
+          <select class="account-select" id="topbarAccountSelect"></select>
+          <button class="btn btn-ghost btn-sm" id="btnTopAddAccount" title="添加新的微软账号">+ 新增账号</button>
+          <button class="btn btn-secondary btn-sm" id="btnTopLogin" title="在独立 Edge 窗口中登录当前账号">登录账号</button>
+          <button class="btn btn-secondary" id="btnInspect">实时检测状态</button>
+          <button class="btn btn-primary" id="btnRunAll">开始全套任务</button>
+          <button class="btn btn-danger hidden" id="btnStop">停止任务</button>
+        </div>
+      </header>
+
+      <!-- Live Progress Strip -->
+      <div class="progress-banner hidden" id="progressBanner">
+        <div class="progress-banner-row">
+          <span class="progress-stage" id="progressDetail">正在执行...</span>
+          <span class="progress-pct" id="progressPercent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progressFill" style="width:0%"></div>
+        </div>
+      </div>
+
+      <!-- View 1: Dashboard -->
+      <section class="view active" id="view-dashboard">
+        <div class="hero-grid">
+          <div class="hero-card">
+            <div class="hero-label">当前可用积分</div>
+            <div class="hero-value" id="heroPoints">--</div>
+            <div class="hero-sub" id="heroSnapshotTime">尚未实时检测</div>
+          </div>
+          <div class="hero-card">
+            <div class="hero-label">每日连续打卡</div>
+            <div class="hero-value" id="heroStreak">-- 天</div>
+            <div class="hero-sub" id="heroTodayGain">今日新增: --</div>
+          </div>
+          <div class="hero-card">
+            <div class="hero-label">待领取积分</div>
+            <div class="hero-value-row">
+              <span class="hero-value" id="heroClaimable">0</span>
+              <button class="btn btn-sm btn-accent hidden" id="btnQuickClaim">一键领取</button>
+            </div>
+            <div class="hero-sub">自动核验划转入账</div>
+          </div>
+          <div class="hero-card">
+            <div class="hero-label">今日任务总状态</div>
+            <div class="hero-value" id="heroOverall">--</div>
+            <div class="hero-sub" id="heroMissingSummary">点击“实时检测状态”核验</div>
+          </div>
+        </div>
+
+        <div class="section-header-row">
+          <h2>核心自动化模块</h2>
+          <span class="section-note">每日定时自动核验与补全 · 已移除视觉搜索</span>
+        </div>
+
+        <div class="modules-grid" id="modulesGrid">
+          <!-- 5 core task cards rendered by app.js -->
+        </div>
+      </section>
+
+      <!-- View 2: Task Details -->
+      <section class="view" id="view-tasks">
+        <div class="detail-columns">
+          <div class="panel">
+            <div class="panel-header">
+              <h3>每日活动 (Daily Set)</h3>
+              <button class="btn btn-sm btn-secondary" onclick="runSingleModule('daily_set')">执行此项</button>
+            </div>
+            <div class="task-list" id="dailySetList"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h3>日常任务 (/earn 日常打卡)</h3>
+              <button class="btn btn-sm btn-secondary" onclick="runSingleModule('earn_tasks')">执行此项</button>
+            </div>
+            <div class="task-list" id="earnDailyList"></div>
+          </div>
+        </div>
+
+        <div class="panel mt-16">
+          <div class="panel-header">
+            <h3>周期任务 / 活动任务 (Quests & Punch Cards)</h3>
+          </div>
+          <div class="task-list" id="punchCardList"></div>
+        </div>
+      </section>
+
+      <!-- View 3: Accounts -->
+      <section class="view" id="view-accounts">
+        <div class="panel">
+          <div class="panel-header">
+            <h3>新增微软账号配置 (独立 Edge 配置文件隔离)</h3>
+          </div>
+          <div class="guide-banner">
+            <strong>多账号登录说明：</strong>每个账号拥有独立的 Edge 配置目录。点击「添加并打开 Edge 登录」后，若 Windows 自动单点登录了默认主账号，请先在第一个标签页（<code>edge://settings/profiles</code>）点击<strong>注销</strong>，再登录您的目标微软账号，完成后关闭 Edge 窗口即可。
+          </div>
+          <div class="form-inline mt-12">
+            <input type="text" id="newAccName" class="input" placeholder="账号备注名 (如: 小号 / 新号)" />
+            <input type="text" id="newAccEmail" class="input" placeholder="微软邮箱 (如: user@gmail.com)" />
+            <button class="btn btn-secondary" id="btnAddAccount">仅添加账号</button>
+            <button class="btn btn-primary" id="btnAddAndLogin">添加并打开 Edge 登录</button>
+          </div>
+        </div>
+
+        <div class="panel mt-16">
+          <div class="panel-header">
+            <h3>已配置账号列表</h3>
+          </div>
+          <div class="accounts-list" id="accountsList"></div>
+        </div>
+      </section>
+
+      <!-- View 4: Schedule & Settings -->
+      <section class="view" id="view-settings">
+        <div class="detail-columns">
+          <div class="panel">
+            <div class="panel-header"><h3>每日自动执行计划</h3></div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">开启每日无感自动打卡 (关软件也自动运行)</div>
+                <div class="setting-desc">保存后自动同步 Windows 后台隐藏计划任务，即使不打开本软件也会全静默零弹窗执行</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="cfgSchedEnabled" /><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">每日执行时间 (24小时制)</div>
+                <div class="setting-desc">例如 08:30，到达时间后每小时静默自检一次，完成后零开销跳过</div>
+              </div>
+              <input type="time" id="cfgSchedTime" class="input input-sm" />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">失败/冷却重试间隔 (分钟)</div>
+                <div class="setting-desc">触发必应搜索冷却或网络波动时的自动重试间隔</div>
+              </div>
+              <input type="number" id="cfgRetryMin" class="input input-sm" min="15" max="240" />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">自动化浏览器运行模式</div>
+                <div class="setting-desc">默认完全无感静默运行，彻底不弹窗、不抢焦点</div>
+              </div>
+              <select id="cfgEdgeMode" class="input input-sm">
+                <option value="headless">完全无感静默模式 (零弹窗推荐)</option>
+                <option value="background_window">后台隐藏窗口模式</option>
+                <option value="visible">前台可见窗口 (调试用)</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">搜索防风控间隔 (秒)</div>
+                <div class="setting-desc">每次必应搜索之间的随机停留范围</div>
+              </div>
+              <div class="range-pair">
+                <input type="number" id="cfgMinDelay" class="input input-xs" step="0.5" min="4" max="30" />
+                <span>~</span>
+                <input type="number" id="cfgMaxDelay" class="input input-xs" step="0.5" min="5" max="45" />
+              </div>
+            </div>
+            <div class="mt-16">
+              <button class="btn btn-primary" id="btnSaveSettings">保存计划与参数</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header"><h3>自动化任务开关与系统集成</h3></div>
+            <div class="toggle-grid">
+              <label class="check-item"><input type="checkbox" id="tskDailySet" /><span>每日活动 (Daily Set)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskEarn" /><span>日常任务与周期打卡 (/earn)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskMobile" /><span>移动应用每日签到 (免手机)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskEdge" /><span>Edge 30 分钟浏览打卡</span></label>
+              <label class="check-item"><input type="checkbox" id="tskSearch" /><span>必应桌面搜索 (实时适配上限)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskClaim" /><span>任务结束后自动领取积分</span></label>
+            </div>
+
+            <hr class="divider" />
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Windows 计划任务后台托管</div>
+                <div class="setting-desc" id="winTaskDesc">即使未打开主窗口，也能到点静默执行</div>
+              </div>
+              <div class="btn-group">
+                <button class="btn btn-sm btn-secondary" id="btnInstallWinTask">安装任务</button>
+                <button class="btn btn-sm btn-ghost" id="btnUninstallWinTask">卸载</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">开机自动最小化启动至托盘</div>
+                <div class="setting-desc">随系统开机启动，常驻右下角托盘图标</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="cfgStartup" /><span class="slider"></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">关闭主窗口时最小化到系统托盘</div>
+                <div class="setting-desc">保持每日定时调度器持续生效</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="cfgMinToTray" /><span class="slider"></span></label>
+            </div>
+
+            <hr class="divider" />
+            <div class="btn-group">
+              <button class="btn btn-secondary" id="btnCleanCache">深度清理浏览器缓存 (保留登录)</button>
+              <button class="btn btn-ghost" id="btnOpenLogsDir">打开日志目录</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 5: Live Logs -->
+      <section class="view" id="view-logs">
+        <div class="panel full-height">
+          <div class="panel-header">
+            <h3>实时执行日志</h3>
+            <div class="btn-group">
+              <button class="btn btn-sm btn-secondary" id="btnOpenLogsDir2">打开日志文件</button>
+              <button class="btn btn-sm btn-ghost" id="btnClearLogs">清空屏幕</button>
+            </div>
+          </div>
+          <div class="log-console" id="logConsole"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Add & Login Account Modal -->
+  <div class="modal-backdrop hidden" id="addAccountModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>新增微软账号并登录</h3>
+        <button class="btn btn-sm btn-ghost" id="btnCloseAccModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="guide-banner">
+          软件会为新账号创建独立隔离的 Edge 配置目录并弹出浏览器：<br />
+          1. 若自动登录了电脑默认微软账号，请先在 <code>edge://settings/profiles</code> 注销；<br />
+          2. 在新窗口中登录目标微软账号（<code>rewards.bing.com</code>）；<br />
+          3. 登录成功看到仪表盘后直接关闭该 Edge 窗口，再点击「实时检测状态」。
+        </div>
+        <div class="modal-field">
+          <label for="modalAccName">账号备注名</label>
+          <input type="text" id="modalAccName" class="input" placeholder="例如: 小号 / 新号" />
+        </div>
+        <div class="modal-field">
+          <label for="modalAccEmail">微软邮箱</label>
+          <input type="text" id="modalAccEmail" class="input" placeholder="例如: yourname@outlook.com" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="btnCancelAccModal">取消</button>
+        <button class="btn btn-secondary" id="btnModalOnlyAdd">仅添加账号</button>
+        <button class="btn btn-primary" id="btnModalAddAndLogin">添加并打开 Edge 登录</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="app.js"></script>
+</body>
+</html>

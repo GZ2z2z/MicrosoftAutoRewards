@@ -1,6 +1,10 @@
 # User Profile & Sessions (Contains confidential login tokens/cookies)
 edge_profile/
 browser_profile/
+profiles/
+data/app_config.json
+data/status_*.json
+data/snapshot_*.json
 
 # Logs & Runtime Diagnostics
 logs/
@@ -21,6 +25,7 @@ __pycache__/
 # Build and packaging artifacts
 *.zip
 *.tar.gz
+*.spec
 dist/
 build/
 

@@ -1,244 +1,135 @@
-# Microsoft Rewards 全自动化打卡助手 (MicrosoftAutoRewards)
+# Microsoft Rewards 桌面助手 (MicrosoftAutoRewards)
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python 3.9+">
-  <img src="https://img.shields.io/badge/Browser-Microsoft%20Edge%20%2F%20Chrome-0078D7.svg?style=flat-square" alt="Browsers">
-  <img src="https://img.shields.io/badge/Engine-Selenium%204-43B02A.svg?style=flat-square" alt="Selenium">
-  <img src="https://img.shields.io/badge/Platform-Windows-0078D4.svg?style=flat-square" alt="Windows">
-  <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
-</p>
+[![Release](https://img.shields.io/github/v/release/GZ2z2z/MicrosoftAutoRewards?style=flat-square&logo=github)](https://github.com/GZ2z2z/MicrosoftAutoRewards/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows)](https://github.com/GZ2z2z/MicrosoftAutoRewards/releases/latest)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/github/license/GZ2z2z/MicrosoftAutoRewards?style=flat-square)](./LICENSE)
 
-高效、稳定、全自动化的 **Microsoft Rewards** 积分赚取与打卡系统。采用 **原生 Edge/Chrome WebDriver 驱动 + 底层反检测指纹隐匿 + 真实前台视口与物理鼠标拟真 + 全任务状态先测后跳 + Windows 计划任务后台无感静默执行**，免除每日手动繁琐操作。
+全新重构的 **Microsoft Rewards Windows 原生桌面端自动化工具**（单文件 `.exe` 开箱即用）。采用 `pywebview` 现代 Fluent 风格桌面界面与系统托盘常驻设计，集成 **Bing 动态上限搜索、`/earn` 每日任务与打卡活动智能完成、移动端 App 每日签到、Edge 浏览积分、待领积分自动领取** 以及 **全后台无感定时执行**。
 
 ---
 
-## ✨ 核心特性
+## 核心特性
 
-- ⚡ **全任务“先检测，已完成则跳过”**：
-  - 所有任务在启动前均先核验微软官方服务器的打卡状态。
-  - 若今日已经完成，直接显示状态并**瞬间跳过**，绝不盲目重复执行或无效挂机，整套检测仅需不到 40 秒！
-- 🎯 **每日活动 (Daily Set) 全自动打卡**：
-  - 自动识别并执行主面板 3 项每日必做任务（自动过滤兑换卡与非任务项）。
-  - 智能测验 (Quiz)、投票 (Poll)、快速活动求解，官方绿色对勾（✔）精确核验。
-- 📷 **必应视觉搜索连续打卡 (Visual Search Streak)**：
-  - 自动定位视觉搜索卡片并检测打卡状态（`活动: 1/1`）。
-  - 通过本地高质图标文件直接调用原生文件检索通道，稳定触发打卡信标，轻松保持连续连胜印章（+5 分）。
-- 🌐 **Edge 浏览器 30 分钟后台静默浏览打卡**：
-  - 实时读取微软后台打卡进度（如 `30/30 分钟`），已完成则直接跳过。
-  - 自动激活官方打卡信标通道，在丰富百科与新闻内容池中自然翻阅与微滚动，保持视口活跃。
-  - 周期性轮询微软服务器记录，达到 30/30 分钟自动优雅收尾。
-- 🔍 **PC 桌面端必应搜索【倒数第二阶段 · 动态差额补齐】**：
-  - **绝不盲搜**：安排在 Edge 浏览之后执行，优先打开【积分明细】抽屉读取微软官方记录（`必应搜索 当前/60`）。
-  - **已满 60/60 直接跳过（0 次搜索）**；若未满分，按差额精确计算所需搜索次数并精准补齐，彻底规避风控与频控。
-- 🎁 **自动领取待入账积分【最后收尾阶段 · 闭环核验】**：
-  - 安排在所有任务全部完成后的最后关卡，统揽当日产生的全部积分。
-  - 精准点击抽屉内部的【领取积分】按钮，一键划转入库。
-  - **二次检测核验确认**：领取后重新扫描抽屉与仪表盘，确认可领取积分已归零（0），并报告最新可用总积分。
-- ⏰ **Windows 计划任务全自动静默托管**：
-  - **人性化时间设置**：支持自然时间输入，如输入 `8.30` 即代表 `08:30`，直接回车默认 `08:30`。
-  - 无控制台黑框、无弹窗、不抢占鼠标焦点，完全后台静默执行。
-  - 支持 **开机自动补跑机制**：若设定时间电脑处于关机状态，开机登录后立即自动补跑。
-- 🚀 **极简跨电脑移植体验**：
-  - 自动排除本机锁定的缓存与凭证文件，代码纯净打包体积小于 100 KB。
-  - 复制到新电脑仅需运行一次配置向导即可永久自动运行。
-- 🧹 **底层防缓存膨胀与瘦身优化**：
-  - 底层限制浏览器磁盘缓存体积，杜绝自动下载臃肿组件包。
-  - 配套一键瘦身脚本，在 100% 保留登录凭证的前提下深度清理临时垃圾。
-- 🧩 **双模运行：附带 Manifest V3 浏览器扩展**：
-  - 额外提供纯前端浏览器插件（位于 `extension/`），支持在 Edge / Chrome 开发者模式下一键载入。
+- **现代桌面端界面与系统托盘**
+  - 基于 `pywebview` 构建 Fluent UI 桌面控制面板，支持积分趋势概览、模块进度追踪、实时日志流与单实例防重复打开保护。
+  - 最小化后自动常驻 Windows 系统托盘，支持从托盘菜单直接一键执行或呼出主窗口。
+- **多账号隔离与可视化登录引导**
+  - 顶部内置 **「+ 新增账号」** 与 **「登录账号」** 按钮，一键打开该账号专属的独立 Edge Profile 窗口完成微软账号登录，各账号 Cookie、配置与积分状态完全隔离（`profiles/`）。
+- **动态上限 Bing 搜索**
+  - 自动探测账户实时搜索积分上限（如 `15` / `60` / `90` 分）与当前缺口，仅按剩余所需次数执行搜索，完成即止，避免无效请求与风控风险。
+- **移动端 App 每日签到（Mobile Check-In）**
+  - 集成微软 OAuth2 授权与移动端 DAPI 打卡接口（`Gamification_Sapphire_DailyCheckIn` / App Daily Check-In），支持多账号独立移动端凭据持久化。
+- **`/earn` 任务智能识别与防卡死过滤**
+  - 自动处理 Daily Set 每日任务集、常规活动卡片及多阶段 Punchcard，自动过滤纯推广横幅卡片。
+  - 智能识别并跳过不可自动化的子任务（如“条款和条件”“设定奖励目标”“搜索 7 天”“立即安装”），避免流程卡死；内置 Quiz 问答与点击类任务自动求解器。
+- **待领积分自动领取 & Edge 浏览任务**
+  - 自动扫描并领取当前账户中所有可执行的一键领取（Auto-Claim）活动积分，并支持 Edge 浏览时长积分获取（已精简移除冗余且高失败率的视觉搜索模块）。
+- **真正无感的后台定时执行**
+  - 驱动层启用 `CREATE_NO_WINDOW` 抑制控制台黑框，支持 `headless` 无头执行。
+  - 在设置中开启定时任务后，程序会自动同步注册 **隐藏模式的 Windows 计划任务**（`MicrosoftRewards_DesktopAuto`），即使完全关闭主界面也能在后台按时静默运行且不弹出浏览器或黑框。
 
 ---
 
-## 🔄 全自动执行链路规范
+## 快速开始
 
-为了确保积分收益最大化且绝不盲目多搜，程序将打卡全过程严格规范为以下 **6 个先后阶段**：
+### 方式一：直接下载桌面端 `.exe`（推荐）
 
-```text
-阶段 1: 每日活动 (Daily Set 3项)        ──> 检查 3/3，已完成则跳过
-阶段 2: 积分赚取 (Earn 日常与周期任务)   ──> 检查各卡片，已完成/未解锁则跳过
-阶段 3: 必应视觉搜索连续打卡             ──> 检查 活动: 1/1，已完成则跳过
-阶段 4: Edge 30 分钟后台静默浏览        ──> 检查 分钟: 30/30，已满额则跳过
-阶段 5: 【倒数第二】PC 桌面端必应搜索    ──> 核验积分明细 60/60，已达标跳过(0搜)，未达标按缺额精准补齐
-阶段 6: 【最后压轴】领取待入账奖励积分   ──> 检查可领取积分，0则跳过；>0一键领取并在领取后二次核验确认清零
-阶段 7: 输出最终积分战报与连胜天数并安全释放浏览器
+1. 前往 [GitHub Releases](https://github.com/GZ2z2z/MicrosoftAutoRewards/releases/latest) 下载最新的 `MicrosoftRewardsDesktop.exe`。
+2. 将 `MicrosoftRewardsDesktop.exe` 放在任意独立文件夹中双击运行（程序会在同级目录自动生成 `data/`、`profiles/`、`logs/`）。
+3. 点击界面顶部 **「+ 新增账号」** 或 **「登录账号」**，在弹出的 Edge 窗口中登录你的微软账号，登录完成后关闭该浏览器窗口即可。
+4. 点击 **「立即执行全部」** 测试运行，或在 **「定时与设置」** 中设定每日自动执行时间。
+
+> **提示**：建议将常用账号设为默认开启；勾选后台无头模式并保存定时设置后，系统会自动创建隐藏的 Windows 定时任务，关掉软件主窗口也可按时静默跑完任务。
+
+---
+
+### 方式二：从源码运行与打包
+
+#### 1. 环境准备
+- Windows 10 / 11
+- Microsoft Edge 浏览器（及与当前系统匹配的网络环境）
+- Python 3.10+（推荐 Python 3.12）
+
+```bash
+git clone https://github.com/GZ2z2z/MicrosoftAutoRewards.git
+cd MicrosoftAutoRewards
+pip install -r requirements.txt
 ```
 
+#### 2. 启动桌面端
+
+```bash
+python main.py
+```
+
+#### 3. 命令行模式（进阶 / 调试）
+
+```bash
+# 仅启动并最小化到系统托盘
+python main.py --tray
+
+# 静默无头执行一轮全部定时任务（供 Windows 任务计划程序调用）
+python main.py --silent-run
+
+# 环境与配置冒烟校验（输出 JSON 后退出）
+python main.py --dry-check
+
+# 对指定账号执行 CLI 检测或流水线（mode: inspect | run）
+python main.py --cli-test --account default --mode inspect
+```
+
+#### 4. 打包单文件 `.exe`
+
+```bash
+python build_exe.py
+```
+
+打包完成后将在 `dist/MicrosoftRewardsDesktop.exe` 生成独立单文件可执行程序。
+
 ---
 
-## 📁 项目目录结构
+## 目录结构
 
 ```text
-MicrosoftAutoRewards/
-├── 一键配置新电脑(初次使用).bat  # 新电脑全自动配置向导 (装依赖+登录+定时)
-├── 安装每日定时任务.bat          # 一键注册 Windows 每日静默计划任务 (支持自定义时间，如 8.30)
-├── 卸载每日定时任务.bat          # 一键移除 Windows 计划任务
-├── 查看运行日志.bat              # 快速查看打卡日志与积分变动结算
-├── 清理缓存垃圾.bat              # 一键深度清理 Edge 临时垃圾 (保留登录)
-├── 打包移植压缩包.bat            # 一键打包纯净绿色便携包 (排除冲突缓存)
-├── run.bat                      # 核心交互式控制台菜单
-├── run_task.bat                 # 定时任务静默批处理脚本
-├── silent_run.vbs               # 彻底消除 CMD 弹窗黑框的 VBS 引导器
-├── rewards_runner.py            # 主程序执行入口
+Microsoft_rewards/
+├── main.py                      # 桌面端 / 托盘 / 静默定时 / CLI 统一入口
+├── build_exe.py                 # PyInstaller 单文件打包脚本
 ├── requirements.txt             # Python 依赖清单
-├── core/                        # 核心功能模块
-│   ├── browser.py               # 浏览器驱动封装与反检测指纹隐匿 (Edge / Chrome 自适应)
-│   ├── dashboard.py             # 每日活动 / 周期打卡执行器、视觉打卡与可领取积分核验
-│   ├── edge_browse.py           # Edge 30分钟静默浏览打卡引擎
-│   ├── searcher.py              # PC 端防风控必应搜索 (积分明细比对与差额补齐)
-│   ├── solvers.py               # 测验、投票与拼图智能求解
-│   └── task_manager.py          # Windows 任务计划管理、时间格式化与缓存清理
-├── data/
-│   └── keywords.py              # 高质量中英文自然搜索词库
-├── extension/                   # 纯净浏览器扩展 (Manifest V3)
-│   ├── manifest.json
-│   ├── background.js
-│   ├── content/
-│   ├── popup/
-│   ├── icons/
-│   └── data/
-└── logs/                        # 自动生成的运行日志目录 (不入库)
+├── app/
+│   ├── config.py                # 应用配置、多账号引导与本地持久化
+│   ├── logger.py                # 结构化日志与 UI 实时日志推送
+│   ├── models.py                # 账号、任务状态与执行结果数据模型
+│   ├── engine/
+│   │   ├── browser.py           # 无黑框 Edge/Chrome WebDriver 管理与登录窗口启动
+│   │   ├── inspector.py         # 积分、搜索上限、/earn 卡片与活动状态解析
+│   │   ├── searcher.py          # 动态上限 Bing 搜索执行器
+│   │   ├── daily_tasks.py       # Daily Set / Punchcard 任务与防卡死过滤
+│   │   ├── solvers.py           # Quiz / 测验 / 互动任务自动解题器
+│   │   ├── mobile_checkin.py    # OAuth2 与移动端 App DAPI 每日签到
+│   │   ├── edge_browse.py       # Edge 浏览积分获取模块
+│   │   ├── claimer.py           # 待领积分自动领取模块
+│   │   └── orchestrator.py      # 全流程任务调度与单账号并发锁控制
+│   ├── scheduler/
+│   │   ├── daemon.py            # 应用内每日定时守卫线程
+│   │   └── win_task.py          # Windows 隐藏计划任务自动注册与同步
+│   └── ui/
+│       ├── bridge.py            # pywebview 前后端 JS Bridge 接口
+│       ├── tray.py              # 系统托盘图标与快捷菜单管理
+│       ├── assets/icon.ico      # 应用图标
+│       └── web/                 # Fluent UI 前端静态资源 (index.html / app.js / styles.css)
+└── data/ & profiles/ & logs/    # 运行期本地产生（已纳入 .gitignore，不会提交至仓库）
 ```
 
 ---
 
-## 🚀 快速上手
+## 隐私与安全说明
 
-### 💻 方式一：本机直接运行与使用
-
-1. **克隆仓库**：
-   ```bash
-   git clone https://github.com/GZ2z2z/MicrosoftAutoRewards.git
-   cd MicrosoftAutoRewards
-   ```
-
-2. **安装依赖**：
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *注意：系统推荐安装有 Microsoft Edge 或 Google Chrome 浏览器。*
-
-3. **初次登录微软账号**：
-   - 双击 `run.bat`，输入选项 `[7]`，在弹出的浏览器窗口中登录您的微软账号。
-   - 登录成功后直接关闭浏览器即可，登录状态会永久保存在本地独立目录中。
-
-4. **开启每日全自动定时打卡**：
-   - 双击运行 `安装每日定时任务.bat`。
-   - 提示输入打卡时间：输入 `8.30`（代表 `08:30`）或直接按【回车键】使用默认时间 `08:30`。
-   - 从此电脑每天将在后台静默自动完成全部任务，彻底无需人工干预！
+- 所有个人账号信息（`data/app_config.json`）、每日状态快照（`data/status_*.json` / `data/snapshot_*.json`）、浏览器登录缓存（`edge_profile/`、`profiles/`）及运行日志（`logs/`）均仅保存在本地并已被 `.gitignore` 严格忽略。
+- 程序不会将你的账号凭据或搜索记录上传至任何第三方服务器。
 
 ---
 
-### 📦 方式二：移植到另一台电脑（极简 3 步）
+## 免责声明
 
-> [!TIP]
-> Windows 对登录凭据使用本机专有硬件密钥加密（DPAPI），因此跨电脑迁移时仅需在新电脑登录一次即可永久有效。
-
-1. **打包/复制代码**：
-   - 在已配置电脑上双击 `打包移植压缩包.bat` 生成 `Microsoft_rewards_portable.zip`（不到 100 KB）。
-   - 将压缩包复制到另一台电脑并解压到任意文件夹。
-2. **运行配置向导**：
-   - 双击 `一键配置新电脑(初次使用).bat`。
-   - 脚本将自动检测 Python 环境、自动安装依赖、弹出窗口供登录一次微软账号，并自动配置每日定时任务。
-3. **享受全自动化**：
-   - 配置完成，后续无需打开任何窗口。
-
----
-
-## 🎮 交互式菜单选项 (`run.bat`)
-
-双击 `run.bat` 时可呼出功能菜单：
-
-```text
-请选择要执行的操作:
-  [1] 一键完成全套任务 (每日活动 + 视觉搜索 + 60分必应搜索 + 自动领奖) [快速推荐]
-  [2] 仅执行每日活动卡片 (Daily Set 3项 + 更多活动)
-  [3] 仅执行 PC 桌面端必应搜索 (确保达到 60/60 满额积分)
-  [4] 后台静默执行 Edge 30分钟浏览打卡 (赚取打卡积分与印章)
-  [5] 后台静默全自动托管打卡 (全套任务 + 视觉搜索 + 60分搜索 + Edge 30分钟浏览 + 领奖) [全托管推荐]
-  [6] 仅执行必应视觉搜索连续打卡
-  [7] 首次登录微软账号 (打开浏览器窗口供登录并永久保存状态)
-  --------------------------------------------------------
-  [8] 安装/配置 Windows 每日定时打卡任务 (静默自动运行)
-  [9] 卸载 Windows 每日定时打卡任务
-  [C] 清理临时缓存垃圾 (深度瘦身，保留登录凭据)
-  [L] 查看运行日志 (积分结算记录)
-  [0] 新电脑一键配置向导 (检测依赖 + 登录 + 自动定时)
-  [P] 生成新电脑纯净移植压缩包 (一键打包，排除冲突缓存)
-```
-
----
-
-## ⚙️ 命令行参数
-
-主程序 `rewards_runner.py` 支持丰富的命令行参数：
-
-| 参数 | 描述 |
-| :--- | :--- |
-| `--headless` | 开启无头静默模式（后台静默执行，写入日志） |
-| `--visual` | 仅执行必应视觉搜索连续打卡 |
-| `--claim` | 仅检查并自动领取待入账积分（附带二次核验） |
-| `--browse30` | 独立执行 Edge 30 分钟后台静默浏览打卡 |
-| `--no-browse30` | 在全自动模式中跳过 30 分钟浏览打卡 |
-| `--daily` | 仅执行每日活动卡片（Daily Set + Earn 任务） |
-| `--search` | 仅执行 PC 桌面端必应搜索（优先读取积分明细差额） |
-| `--count N` | 指定单次必应搜索最大上限（默认 22 次，自动核验补足至 60/60 满分） |
-| `--time TIME` | 指定每日定时任务执行时间（例如 `8.30` 或 `08:30`，默认 `08:30`） |
-| `--browser` | 选择浏览器引擎（auto/chrome/edge，默认为 auto） |
-| `--login` | 打开前台浏览器窗口供首次登录账号 |
-| `--clean` | 深度清理运行时产生的缓存垃圾 |
-| `--install-task` | 注册/更新 Windows 每日定时打卡任务 |
-| `--uninstall-task`| 从系统计划任务中卸载自动任务 |
-| `--view-log` | 使用记事本查看运行日志 |
-| `--setup` | 启动新电脑初始化配置向导 |
-| `--pack` | 生成用于跨电脑移植的纯净压缩包 |
-
----
-
-## 🧩 浏览器插件模式使用说明
-
-如果您希望直接在现有的浏览器内进行轻量级前端打卡：
-1. 打开浏览器扩展管理页面：
-   - Edge: `edge://extensions/`
-   - Chrome: `chrome://extensions/`
-2. 打开右上角 **“开发者模式”** 开关。
-3. 点击 **“加载已解压的扩展程序”**，选择项目根目录下的 **`extension`** 文件夹。
-4. 点击右上角扩展栏图标，点击【⚡ 一键开始全部任务】即可。
-
----
-
-## ❓ 常见问题排查 (FAQ)
-
-<details>
-<summary><b>Q1: 为什么我的定时任务没有在指定时间跳出黑框？</b></summary>
-这是专为免打扰设计的特性！程序通过 <code>silent_run.vbs</code> 实现了完全后台无弹窗静默运行。您可以双击 <code>查看运行日志.bat</code> 或查看 <code>logs/rewards.log</code> 确认任务执行进度与积分结算情况。
-</details>
-
-<details>
-<summary><b>Q2: 电脑在设定的打卡时间处于关机状态怎么办？</b></summary>
-无需担心！在注册 Windows 计划任务时已启用 <code>StartWhenAvailable</code>（开机立即补跑）参数。只要电脑开机进入桌面，系统会在几分钟内自动启动后台打卡补跑。
-</details>
-
-<details>
-<summary><b>Q3: 设置定时任务时输入时间的格式有什么要求？</b></summary>
-程序已内置智能时间解析器：输入 <code>8.30</code> 会自动识别为 <code>08:30</code>，同时也支持 <code>8:30</code>、<code>08:30</code>、<code>9.00</code>、<code>12.30</code> 等常见格式；直接回车默认按 <code>08:30</code> 设定。
-</details>
-
-<details>
-<summary><b>Q4: 为什么今天只用了几十秒就结束了？</b></summary>
-程序具备全面的<b>“先检测，已完成则跳过”</b>特性。如果当天的每日任务、视觉搜索、Edge 30分钟或 60 分搜索已经满额达成，程序会直接跳过对应环节，绝不做无效重复操作。
-</details>
-
-<details>
-<summary><b>Q5: 项目运行一段时间后体积会变大吗？</b></summary>
-不会。底层驱动已严格限制磁盘缓存大小为 10MB 并禁用了组件自动更新。您也可以随时双击 <code>清理缓存垃圾.bat</code> 进行彻底瘦身。
-</details>
-
----
-
-## 📜 开源协议
-
-本项目基于 [MIT License](LICENSE) 开源发布。
-
-## ⚠️ 免责声明
-
-本项目仅供个人学习、自动化测试与技术研究使用。请合理使用自动化脚本，严格遵守微软服务条款。作者不对任何因不当使用而引发的账户限制或问题承担责任。
+本项目仅供学习 Windows 桌面开发、浏览器自动化与网络协议分析使用。请合理控制自动化执行频率并遵守 Microsoft 服务条款；因使用本工具导致的账号异常或积分变动风险需由使用者自行承担。
