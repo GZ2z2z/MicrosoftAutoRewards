@@ -3,8 +3,11 @@ edge_profile/
 browser_profile/
 profiles/
 data/app_config.json
+data/*.corrupt.bak
 data/status_*.json
 data/snapshot_*.json
+data/used_keywords_*.json
+data/schedule_state.json
 
 # Logs & Runtime Diagnostics
 logs/

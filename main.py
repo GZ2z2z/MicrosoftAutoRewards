@@ -5,15 +5,17 @@ Supports:
   - Normal GUI mode (pywebview + system tray + in-app daily scheduler)
   - --tray: Start minimized to system tray with scheduler active
   - --silent-run: Run scheduled cycle headlessly without GUI (for Windows Task Scheduler)
+  - --force: Force execution (ignore today's completed status or disabled schedule)
   - --dry-check: Verify environment & config and exit 0 (smoke check)
-  - --cli-test: Run inspect or pipeline directly from CLI for a specified account
+  - --cli-inspect <account_id>: Inspect live account status from CLI (respects config)
+  - --cli-run <account_id>: Run automation pipeline from CLI (optional --modules)
+  - --cli-login <account_id>: Open detached Edge login window for a specified account
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import threading
 from pathlib import Path
@@ -41,10 +43,23 @@ def _acquire_gui_mutex():
         return None
     try:
         import ctypes
-        kernel32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         mutex = kernel32.CreateMutexW(None, False, "MicrosoftRewardsDesktopAppMutex")
+        last_err = ctypes.get_last_error()
         ERROR_ALREADY_EXISTS = 183
-        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        if last_err == ERROR_ALREADY_EXISTS:
+            if mutex:
+                try:
+                    kernel32.CloseHandle(mutex)
+                except Exception:
+                    pass
             ctypes.windll.user32.MessageBoxW(
                 0,
                 "Microsoft Rewards 桌面助手已在运行中，请查看屏幕右下角系统托盘图标。",
@@ -57,6 +72,37 @@ def _acquire_gui_mutex():
         return None
 
 
+def _release_gui_mutex(mutex_handle) -> None:
+    """Close Win32 GUI mutex handle cleanly on exit."""
+    if sys.platform != "win32" or not mutex_handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(mutex_handle)
+    except Exception:
+        pass
+
+
+def _shutdown_orchestrator(timeout: float = 8.0) -> None:
+    """Gracefully shut down orchestrator, falling back to request_stop if shutdown() is unavailable."""
+    shutdown_fn = getattr(orchestrator, "shutdown", None)
+    if callable(shutdown_fn):
+        try:
+            shutdown_fn(timeout=timeout)
+            return
+        except Exception as e:
+            logger.warn(f"编排器优雅退出异常: {e}", "system")
+    try:
+        orchestrator.request_stop()
+    except Exception:
+        pass
+
+
 def launch_desktop_app(start_minimized: bool = False):
     import webview
 
@@ -64,79 +110,121 @@ def launch_desktop_app(start_minimized: bool = False):
     if gui_mutex is False:
         return
 
-    load_config()
-    ensure_icon_files()
-    web_entry = BUNDLE_DIR / "app" / "ui" / "web" / "index.html"
-    if not web_entry.exists():
-        web_entry = Path(__file__).resolve().parent / "app" / "ui" / "web" / "index.html"
+    quitting = threading.Event()
+    shutdown_lock = threading.Lock()
+    shutdown_done = {"flag": False}
+    tray: TrayManager | None = None
 
-    bridge = DesktopBridge()
-    quitting = {"flag": False}
-
-    window = webview.create_window(
-        title="Microsoft Rewards 桌面助手",
-        url=web_entry.as_uri(),
-        js_api=bridge,
-        width=1160,
-        height=760,
-        min_size=(940, 620),
-        hidden=start_minimized,
-    )
-    bridge.set_window(window)
-
-    def show_window():
+    def graceful_shutdown():
+        with shutdown_lock:
+            if shutdown_done["flag"]:
+                return
+            shutdown_done["flag"] = True
+        quitting.set()
         try:
-            window.show()
-            window.restore()
+            scheduler_daemon.cancel_active_cycle()
+            scheduler_daemon.stop()
         except Exception:
             pass
+        _shutdown_orchestrator(timeout=8.0)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
 
-    def run_all_from_tray():
-        if not orchestrator.is_running:
-            acc_id = load_config().get("active_account_id")
-            threading.Thread(
-                target=orchestrator.run_pipeline,
-                kwargs={"account_id": acc_id, "modules": None, "silent": False},
-                daemon=True,
-            ).start()
+    try:
+        load_config()
+        ensure_icon_files()
+        web_entry = BUNDLE_DIR / "app" / "ui" / "web" / "index.html"
+        if not web_entry.exists():
+            web_entry = Path(__file__).resolve().parent / "app" / "ui" / "web" / "index.html"
 
-    def quit_app():
-        quitting["flag"] = True
-        scheduler_daemon.stop()
-        orchestrator.request_stop()
-        try:
-            window.destroy()
-        except Exception:
-            pass
+        bridge = DesktopBridge()
 
-    tray = TrayManager(on_show=show_window, on_run_all=run_all_from_tray, on_quit=quit_app)
+        window = webview.create_window(
+            title="Microsoft Rewards 桌面助手",
+            url=web_entry.as_uri(),
+            js_api=bridge,
+            width=1200,
+            height=780,
+            min_size=(960, 640),
+            hidden=start_minimized,
+        )
+        bridge.set_window(window)
 
-    def on_closing():
-        if not quitting["flag"]:
-            cfg = load_config()
-            if (cfg.get("ui") or {}).get("minimize_to_tray", True):
+        def show_window():
+            try:
+                window.show()
+                window.restore()
+            except Exception:
+                pass
+
+        def run_all_from_tray():
+            if not orchestrator.is_running:
+                acc_id = load_config().get("active_account_id")
+                threading.Thread(
+                    target=orchestrator.run_pipeline,
+                    kwargs={"account_id": acc_id, "modules": None, "silent": False},
+                    daemon=True,
+                ).start()
+
+        def quit_app():
+            quitting.set()
+            try:
+                scheduler_daemon.cancel_active_cycle()
+                scheduler_daemon.stop()
+            except Exception:
+                pass
+            try:
+                orchestrator.request_stop()
+            except Exception:
+                pass
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
+        tray = TrayManager(on_show=show_window, on_run_all=run_all_from_tray, on_quit=quit_app)
+
+        def on_closing():
+            if not quitting.is_set():
+                cfg = load_config()
+                if (cfg.get("ui") or {}).get("minimize_to_tray", True):
+                    try:
+                        window.hide()
+                    except Exception:
+                        pass
+                    return False  # Cancel close -> minimize to tray
+            quitting.set()
+            try:
+                scheduler_daemon.cancel_active_cycle()
+                scheduler_daemon.stop()
+            except Exception:
+                pass
+            try:
+                orchestrator.request_stop()
+            except Exception:
+                pass
+            if tray is not None:
                 try:
-                    window.hide()
+                    tray.stop()
                 except Exception:
                     pass
-                return False  # Cancel close -> minimize to tray
-        quitting["flag"] = True
-        scheduler_daemon.stop()
-        orchestrator.request_stop()
-        tray.stop()
-        return True
+            return True
 
-    window.events.closing += on_closing
+        window.events.closing += on_closing
 
-    def on_started():
-        tray.start()
-        scheduler_daemon.start()
-        logger.info("Microsoft Rewards 桌面助手已就绪。", "system")
+        def on_started():
+            if tray is not None:
+                tray.start()
+            scheduler_daemon.start()
+            logger.info("Microsoft Rewards 桌面助手已就绪。", "system")
 
-    webview.start(on_started, debug=False)
-    scheduler_daemon.stop()
-    tray.stop()
-    os._exit(0)
+        webview.start(on_started, debug=False)
+    finally:
+        graceful_shutdown()
+        _release_gui_mutex(gui_mutex)
 
 
 def main():
@@ -166,7 +254,7 @@ def main():
         sys.exit(0 if ok else 1)
 
     if args.cli_inspect:
-        snap = orchestrator.inspect_account(args.cli_inspect, headless=False)
+        snap = orchestrator.inspect_account(args.cli_inspect, headless=None)
         print(json.dumps(snap, ensure_ascii=False, indent=2))
         sys.exit(0 if snap else 1)
 

@@ -84,35 +84,44 @@ class TrayManager:
         self._on_show = on_show
         self._on_run_all = on_run_all
         self._on_quit = on_quit
+        self._lock = threading.Lock()
         self._icon = None
         self._thread: Optional[threading.Thread] = None
 
     def start(self):
-        try:
-            import pystray
-            from pystray import MenuItem as Item
+        with self._lock:
+            if self._icon is not None:
+                return
+            try:
+                import pystray
+                from pystray import MenuItem as Item
 
-            img = create_app_icon_image(64)
-            menu = pystray.Menu(
-                Item("打开主界面", lambda icon, item: self._on_show(), default=True),
-                Item("立即执行全套打卡", lambda icon, item: self._on_run_all()),
-                pystray.Menu.SEPARATOR,
-                Item("退出程序", lambda icon, item: self._quit_clicked()),
-            )
-            self._icon = pystray.Icon("MicrosoftRewardsDesktop", img, "Microsoft Rewards 桌面助手", menu)
-            self._thread = threading.Thread(target=self._icon.run, name="TrayIcon", daemon=True)
-            self._thread.start()
-        except Exception as e:
-            logger.warn(f"系统托盘初始化失败: {e}", "ui")
+                img = create_app_icon_image(64)
+                menu = pystray.Menu(
+                    Item("打开主界面", lambda icon, item: self._on_show(), default=True),
+                    Item("立即执行全套打卡", lambda icon, item: self._on_run_all()),
+                    pystray.Menu.SEPARATOR,
+                    Item("退出程序", lambda icon, item: self._quit_clicked()),
+                )
+                icon = pystray.Icon("MicrosoftRewardsDesktop", img, "Microsoft Rewards 桌面助手", menu)
+                thread = threading.Thread(target=icon.run, name="TrayIcon", daemon=True)
+                self._icon = icon
+                self._thread = thread
+                thread.start()
+            except Exception as e:
+                logger.warn(f"系统托盘初始化失败: {e}", "ui")
 
     def _quit_clicked(self):
         self.stop()
         self._on_quit()
 
     def stop(self):
-        if self._icon:
+        with self._lock:
+            icon = self._icon
+            self._icon = None
+            self._thread = None
+        if icon is not None:
             try:
-                self._icon.stop()
+                icon.stop()
             except Exception:
                 pass
-            self._icon = None

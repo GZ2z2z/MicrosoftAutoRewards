@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
 """
 Reliable Microsoft Edge 30-minute browsing streak engine.
-Key improvements over legacy implementation:
-- Runs in a real non-headless Edge window pushed unobtrusively behind active windows
-  (native Edge telemetry pauses if minimized or stripped of Edge features).
-- Keeps browsing tab alive while checking progress in a secondary tab every 5 minutes.
-- Detects stalls (2 consecutive checks with 0 progress) and re-triggers official streak beacons.
-- Reports honest truth: returns True ONLY if verified current >= target (30/30).
+Key anti-risk-control & reliability design:
+- Runs in a real non-headless Edge window pushed behind active windows via Z-order
+  (keeping normal on-screen geometry & native Edge telemetry intact).
+- Zero synthetic focus/visibilitychange event spoofing.
+- Diverse pool of genuine MSN / Bing / Microsoft news & knowledge pages shuffled per run.
+- Human-jittered scroll (35-75s), page switch (140-240s), and progress check (240-360s) intervals.
+- Checks progress via in-browser /api/getuserinfo?type=1 first before falling back to DOM reload.
 """
 
 from __future__ import annotations
 
 import random
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from app.engine.browser import send_browser_to_background, simulate_scroll, wait_for_document_ready
-from app.engine.inspector import RewardsInspector
+from app.engine.browser import (
+    human_sleep,
+    interruptible_sleep,
+    send_browser_to_background,
+    simulate_scroll,
+    wait_for_document_ready,
+)
+from app.engine.inspector import DASHBOARD_URL, RewardsInspector
 from app.logger import logger
 
 EDGE_STREAK_LAUNCH_URL = (
@@ -25,22 +32,125 @@ EDGE_STREAK_LAUNCH_URL = (
 )
 BING_STREAK_ACTIVATE_URL = "https://www.bing.com/?rwgbopen=1&FORM=rwbsl1"
 
-BROWSE_URLS = [
-    "https://www.bing.com/search?q=world+news+today&FORM=HDRSC1",
-    "https://www.bing.com/search?q=%E7%A7%91%E6%8A%80%E5%89%8D%E6%B2%BF%E6%96%B0%E9%97%BB&FORM=HDRSC1",
-    "https://www.bing.com/search?q=James+Webb+Space+Telescope+images&FORM=HDRSC1",
-    "https://www.bing.com/search?q=%E4%B8%96%E7%95%8C%E8%87%AA%E7%84%B6%E9%81%97%E4%BA%A7%E9%A3%8E%E5%85%89&FORM=HDRSC1",
-    "https://www.bing.com/search?q=renewable+energy+solar+technology&FORM=HDRSC1",
-    "https://www.bing.com/search?q=%E6%B7%B1%E6%B5%B7%E6%8E%A2%E7%B4%A2%E4%B8%8E%E6%B5%B7%E6%B4%8B%E7%A7%91%E5%AD%A6&FORM=HDRSC1",
-    "https://www.bing.com/search?q=%E5%A4%A9%E6%96%87%E5%AD%A6%E6%9C%80%E6%96%B0%E5%8F%91%E7%8E%B0&FORM=HDRSC1",
+BROWSE_URLS: List[str] = [
+    "https://www.msn.cn/zh-cn",
+    "https://www.msn.cn/zh-cn/news",
+    "https://www.msn.cn/zh-cn/weather",
+    "https://www.msn.cn/zh-cn/lifestyle",
+    "https://www.msn.cn/zh-cn/money",
+    "https://www.msn.cn/zh-cn/sports",
+    "https://www.msn.cn/zh-cn/autos",
+    "https://www.msn.cn/zh-cn/health",
+    "https://www.msn.cn/zh-cn/travel",
+    "https://www.msn.cn/zh-cn/entertainment",
+    "https://www.msn.cn/zh-cn/foodanddrink",
+    "https://cn.bing.com/news",
+    "https://cn.bing.com/images/trending",
+    "https://cn.bing.com/videos/trending",
+    "https://cn.bing.com/maps",
+    "https://cn.bing.com/dict",
+    "https://www.microsoft.com/zh-cn/",
+    "https://www.microsoft.com/zh-cn/edge",
+    "https://www.microsoft.com/zh-cn/windows",
+    "https://learn.microsoft.com/zh-cn/",
+    "https://news.microsoft.com/",
 ]
 
 
-def _check_edge_progress(driver, inspector: RewardsInspector, browse_tab: str, check_tab: str) -> Dict[str, Any]:
-    driver.switch_to.window(check_tab)
-    tile = inspector.get_edge_browse_tile()
-    driver.switch_to.window(browse_tab)
-    return tile or {"current": 0, "target": 30}
+def _extract_edge_tile_from_getuserinfo(data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    Attempt to parse Edge 30-min browsing progress from /api/getuserinfo?type=1 JSON.
+    Returns {'current': int, 'target': int} if present, else None (allowing DOM fallback).
+    """
+    if not isinstance(data, dict):
+        return None
+    dashboard = data.get("dashboard") if isinstance(data.get("dashboard"), dict) else data
+    if not isinstance(dashboard, dict):
+        return None
+
+    candidates: List[Dict[str, Any]] = []
+    for key in ("morePromotions", "promotionalItems"):
+        val = dashboard.get(key)
+        if isinstance(val, list):
+            candidates.extend(x for x in val if isinstance(x, dict))
+
+    promotional_item = dashboard.get("promotionalItem")
+    if isinstance(promotional_item, dict):
+        candidates.append(promotional_item)
+
+    for item in candidates:
+        blob = " ".join(
+            str(item.get(k) or "")
+            for k in ("name", "title", "description", "promotionType", "offerId")
+        ).lower()
+        if "edge" in blob and any(tok in blob for tok in ("brows", "streak", "minute", "30", "浏览", "分钟")):
+            tgt = int(item.get("activityProgressMax") or item.get("pointProgressMax") or 0)
+            cur = int(item.get("activityProgress") or item.get("pointProgress") or 0)
+            if 10 <= tgt <= 60:
+                return {"current": cur, "target": tgt}
+            if item.get("complete") is True and tgt > 0:
+                return {"current": tgt, "target": tgt}
+    return None
+
+
+def _is_driver_headless(driver) -> bool:
+    caps = getattr(driver, "capabilities", None) or {}
+    for opt_key in ("ms:edgeOptions", "goog:chromeOptions"):
+        args = (caps.get(opt_key) or {}).get("args") or []
+        if any("--headless" in str(a).lower() for a in args):
+            return True
+    return False
+
+
+def _check_edge_progress(
+    driver,
+    inspector: RewardsInspector,
+    browse_tab: str,
+    check_tab: str,
+    stop_event=None,
+) -> Dict[str, Any]:
+    if stop_event and stop_event.is_set():
+        return {"current": 0, "target": 30}
+    try:
+        driver.switch_to.window(check_tab)
+        cur_url = (driver.current_url or "").lower()
+        if "rewards.bing.com" not in cur_url:
+            driver.get(DASHBOARD_URL)
+            wait_for_document_ready(driver, 15, stop_event=stop_event)
+            if interruptible_sleep(1.5, stop_event):
+                return {"current": 0, "target": 30}
+
+        if stop_event and stop_event.is_set():
+            return {"current": 0, "target": 30}
+
+        # 1. Try fast in-browser getuserinfo API first (no full DOM reload)
+        try:
+            from app.engine.rewards_api import fetch_getuserinfo_in_browser  # type: ignore
+
+            raw = fetch_getuserinfo_in_browser(driver)
+            api_tile = _extract_edge_tile_from_getuserinfo(raw)
+            if api_tile and api_tile.get("target"):
+                return api_tile
+        except Exception:
+            if stop_event and stop_event.is_set():
+                return {"current": 0, "target": 30}
+
+        if stop_event and stop_event.is_set():
+            return {"current": 0, "target": 30}
+
+        # 2. Fallback to DOM dashboard/earn tile inspection
+        tile = inspector.get_edge_browse_tile()
+        return tile or {"current": 0, "target": 30}
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return {"current": 0, "target": 30}
+        raise
+    finally:
+        if not (stop_event and stop_event.is_set()):
+            try:
+                driver.switch_to.window(browse_tab)
+            except Exception:
+                pass
 
 
 def run_edge_30min_browsing(
@@ -54,15 +164,29 @@ def run_edge_30min_browsing(
     """
     Execute Edge 30-minute browsing streak until verified 30/30 or dynamic timeout.
     """
+    if stop_event and stop_event.is_set():
+        logger.info("Edge 浏览打卡已响应停止信号，跳过执行。", "edge_browse")
+        return {"available": False, "completed": False, "current_min": 0, "target_min": 30}
+
     logger.info("正在检查【Edge 30 分钟浏览打卡】进度...", "edge_browse")
-    edge_tile = initial_tile if (initial_tile and initial_tile.get("target")) else inspector.get_edge_browse_tile()
+    try:
+        edge_tile = initial_tile if (initial_tile and initial_tile.get("target")) else inspector.get_edge_browse_tile()
+    except Exception:
+        if stop_event and stop_event.is_set():
+            logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
+            return {"available": False, "completed": False, "current_min": 0, "target_min": 30}
+        raise
+
+    if stop_event and stop_event.is_set():
+        logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
+        return {"available": bool(edge_tile), "completed": False, "current_min": 0, "target_min": 30}
 
     if not edge_tile:
         logger.info("当前账号未包含【Microsoft Edge 30分钟浏览】卡片，跳过。", "edge_browse")
         return {"available": False, "completed": True, "current_min": 0, "target_min": 30}
 
-    cur_min = edge_tile["current"]
-    tgt_min = edge_tile["target"]
+    cur_min = int(edge_tile.get("current", 0) or 0)
+    tgt_min = int(edge_tile.get("target", 30) or 30)
 
     if cur_min >= tgt_min:
         logger.success(f"Edge 浏览打卡已达标 ({cur_min}/{tgt_min} 分钟)，跳过。", "edge_browse")
@@ -75,77 +199,103 @@ def run_edge_30min_browsing(
         "edge_browse",
     )
 
-    # Keep Edge unminimized only when running in non-headless window mode
-    is_headless = bool(getattr(driver, "capabilities", {}).get("ms:edgeOptions", {}).get("args", []) and "--headless=new" in getattr(driver, "capabilities", {}).get("ms:edgeOptions", {}).get("args", []))
-    if not is_headless:
-        send_browser_to_background(driver)
-
-    # Trigger official streak activation beacons
-    for act_url in (EDGE_STREAK_LAUNCH_URL, BING_STREAK_ACTIVATE_URL):
-        try:
-            driver.get(act_url)
-            time.sleep(3.0)
-        except Exception:
-            pass
-
-    browse_tab = driver.current_window_handle
-    driver.execute_script("window.open('about:blank', '_blank');")
-    time.sleep(0.8)
-    check_tab = [w for w in driver.window_handles if w != browse_tab][0]
-    driver.switch_to.window(browse_tab)
-
-    urls = list(BROWSE_URLS)
-    random.shuffle(urls)
-    idx = 0
-    driver.get(urls[0])
-    wait_for_document_ready(driver, 12)
-
-    start_ts = time.time()
-    last_check_ts = start_ts
-    last_nav_ts = start_ts
-    last_progress_min = cur_min
-    stall_count = 0
-
+    browse_tab = None
+    check_tab = None
     try:
+        # Keep Edge behind Z-order (normal on-screen coords) when running non-headless
+        if not _is_driver_headless(driver):
+            send_browser_to_background(driver)
+
+        # Trigger official streak activation beacons
+        for act_url in (EDGE_STREAK_LAUNCH_URL, BING_STREAK_ACTIVATE_URL):
+            if stop_event and stop_event.is_set():
+                break
+            try:
+                driver.get(act_url)
+                if human_sleep(2.5, 4.0, stop_event):
+                    break
+            except Exception:
+                if stop_event and stop_event.is_set():
+                    break
+
+        if stop_event and stop_event.is_set():
+            logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
+            return {"available": True, "completed": False, "current_min": cur_min, "target_min": tgt_min}
+
+        browse_tab = driver.current_window_handle
+        before_handles = set(driver.window_handles)
+        driver.execute_script("window.open(arguments[0], '_blank');", DASHBOARD_URL)
+        if human_sleep(0.8, 1.4, stop_event):
+            logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
+            return {"available": True, "completed": False, "current_min": cur_min, "target_min": tgt_min}
+        new_tabs = [w for w in driver.window_handles if w not in before_handles]
+        check_tab = new_tabs[0] if new_tabs else browse_tab
+        driver.switch_to.window(browse_tab)
+
+        urls = list(BROWSE_URLS)
+        random.shuffle(urls)
+        idx = 0
+        try:
+            driver.get(urls[0])
+            wait_for_document_ready(driver, 15, stop_event=stop_event)
+        except Exception:
+            if stop_event and stop_event.is_set():
+                logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
+                return {"available": True, "completed": False, "current_min": cur_min, "target_min": tgt_min}
+
+        start_ts = time.time()
+        last_check_ts = start_ts
+        last_nav_ts = start_ts
+        next_nav_interval = random.uniform(140.0, 240.0)
+        next_check_interval = random.uniform(240.0, 360.0)
+        last_progress_min = cur_min
+        stall_count = 0
+
         while not (stop_event and stop_event.is_set()):
             elapsed_min = (time.time() - start_ts) / 60.0
             if elapsed_min >= max_wait_min:
                 logger.warn(f"已达最大等待时长 ({max_wait_min} 分钟)，执行最终进度核验...", "edge_browse")
                 break
 
-            # Simulate natural reading & micro-focus
-            simulate_scroll(driver, steps=random.randint(2, 3), stop_event=stop_event)
-            try:
-                driver.execute_script(
-                    "window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));"
-                )
-            except Exception:
-                pass
-
-            # Sleep ~45s in small increments so stop_event reacts immediately and CPU stays low
-            for _ in range(90):
-                if stop_event and stop_event.is_set():
-                    break
-                time.sleep(0.5)
+            # Natural reading scroll without any synthetic focus/visibilitychange events
+            simulate_scroll(driver, steps=random.randint(2, 4), stop_event=stop_event)
             if stop_event and stop_event.is_set():
                 break
 
-            # Switch article/page every ~180 seconds
-            if time.time() - last_nav_ts >= 180:
-                last_nav_ts = time.time()
-                idx += 1
-                try:
-                    driver.get(urls[idx % len(urls)])
-                    wait_for_document_ready(driver, 12)
-                except Exception:
-                    pass
+            # Instant-interruptible jittered reading pause (35-75s)
+            scroll_wait = random.uniform(35.0, 75.0)
+            if interruptible_sleep(scroll_wait, stop_event):
+                break
 
-            # Check server-side progress every 5 minutes (300s)
-            if time.time() - last_check_ts >= 300:
-                last_check_ts = time.time()
-                prog = _check_edge_progress(driver, inspector, browse_tab, check_tab)
-                cur_min = prog.get("current", cur_min)
-                tgt_min = prog.get("target", tgt_min)
+            now_ts = time.time()
+
+            # Switch page every 140-240s with fresh jitter
+            if now_ts - last_nav_ts >= next_nav_interval:
+                last_nav_ts = now_ts
+                next_nav_interval = random.uniform(140.0, 240.0)
+                idx += 1
+                if idx >= len(urls):
+                    random.shuffle(urls)
+                    idx = 0
+                try:
+                    driver.get(urls[idx])
+                    wait_for_document_ready(driver, 15, stop_event=stop_event)
+                except Exception:
+                    if stop_event and stop_event.is_set():
+                        break
+
+            if stop_event and stop_event.is_set():
+                break
+
+            # Check server-side progress every 240-360s with fresh jitter
+            if now_ts - last_check_ts >= next_check_interval:
+                last_check_ts = now_ts
+                next_check_interval = random.uniform(240.0, 360.0)
+                prog = _check_edge_progress(driver, inspector, browse_tab, check_tab, stop_event=stop_event)
+                if stop_event and stop_event.is_set():
+                    break
+                cur_min = int(prog.get("current", cur_min) or cur_min)
+                tgt_min = int(prog.get("target", tgt_min) or tgt_min)
                 logger.info(
                     f"Edge 浏览实时进度核验: {cur_min}/{tgt_min} 分钟 (已持续 {elapsed_min:.1f} 分钟)",
                     "edge_browse",
@@ -162,35 +312,61 @@ def run_edge_30min_browsing(
                     logger.warn(f"Edge 浏览分钟数连续 {stall_count} 次未增长，正在重新激活遥测信标...", "edge_browse")
                     if stall_count >= 2:
                         for act_url in (EDGE_STREAK_LAUNCH_URL, BING_STREAK_ACTIVATE_URL):
+                            if stop_event and stop_event.is_set():
+                                break
                             try:
                                 driver.get(act_url)
-                                time.sleep(2.5)
+                                if human_sleep(2.0, 3.5, stop_event):
+                                    break
                             except Exception:
-                                pass
-                        idx += 1
-                        driver.get(urls[idx % len(urls)])
+                                if stop_event and stop_event.is_set():
+                                    break
+                        if stop_event and stop_event.is_set():
+                            break
+                        idx = (idx + 1) % len(urls)
+                        try:
+                            driver.get(urls[idx])
+                            wait_for_document_ready(driver, 15, stop_event=stop_event)
+                        except Exception:
+                            if stop_event and stop_event.is_set():
+                                break
                 else:
                     stall_count = 0
                 last_progress_min = cur_min
 
-        # Final check
-        final_prog = _check_edge_progress(driver, inspector, browse_tab, check_tab)
-        cur_min = final_prog.get("current", cur_min)
-        tgt_min = final_prog.get("target", tgt_min)
+        # Final check (skip if explicitly stopped by user to exit quickly)
+        if stop_event and stop_event.is_set():
+            logger.info(f"Edge 浏览打卡已手动停止 (当前 {cur_min}/{tgt_min} 分钟)。", "edge_browse")
+            return {"available": True, "completed": cur_min >= tgt_min, "current_min": cur_min, "target_min": tgt_min}
+
+        final_prog = _check_edge_progress(driver, inspector, browse_tab, check_tab, stop_event=stop_event)
+        cur_min = int(final_prog.get("current", cur_min) or cur_min)
+        tgt_min = int(final_prog.get("target", tgt_min) or tgt_min)
         done = cur_min >= tgt_min
         if done:
             logger.success(f"最终 Edge 浏览进度: {cur_min}/{tgt_min} 分钟 (已完成)", "edge_browse")
         else:
-            logger.warn(f"最终 Edge 浏览进度: {cur_min}/{tgt_min} 分钟 (未满 30 分钟)", "edge_browse")
+            logger.warn(f"最终 Edge 浏览进度: {cur_min}/{tgt_min} 分钟 (未满 {tgt_min} 分钟)", "edge_browse")
         return {"available": True, "completed": done, "current_min": cur_min, "target_min": tgt_min}
+    except Exception:
+        if stop_event and stop_event.is_set():
+            logger.info(f"Edge 浏览打卡已响应停止信号并退出 (当前 {cur_min}/{tgt_min} 分钟)。", "edge_browse")
+            return {"available": True, "completed": cur_min >= tgt_min, "current_min": cur_min, "target_min": tgt_min}
+        raise
     finally:
-        try:
-            driver.switch_to.window(check_tab)
-            driver.close()
-        except Exception:
-            pass
-        try:
-            driver.switch_to.window(browse_tab)
-        except Exception:
-            if driver.window_handles:
-                driver.switch_to.window(driver.window_handles[0])
+        if not (stop_event and stop_event.is_set()):
+            if check_tab and check_tab != browse_tab:
+                try:
+                    driver.switch_to.window(check_tab)
+                    driver.close()
+                except Exception:
+                    pass
+            if browse_tab:
+                try:
+                    driver.switch_to.window(browse_tab)
+                except Exception:
+                    try:
+                        if driver.window_handles:
+                            driver.switch_to.window(driver.window_handles[0])
+                    except Exception:
+                        pass

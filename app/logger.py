@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Thread-safe structured logger with ring buffer and live UI event listeners.
+Thread-safe structured logger with ring buffer, rotating file output, and live UI event listeners.
 """
 
 from __future__ import annotations
 
+import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import threading
 from collections import deque
@@ -16,11 +18,21 @@ from app.config import LOGS_DIR
 
 
 class AppLogger:
-    def __init__(self, max_entries: int = 500):
+    def __init__(
+        self,
+        max_entries: int = 500,
+        max_bytes: int = 5 * 1024 * 1024,
+        backup_count: int = 3,
+    ):
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._entries: Deque[Dict[str, Any]] = deque(maxlen=max_entries)
         self._seq = 0
         self._log_file = LOGS_DIR / "rewards.log"
+        self._max_bytes = max_bytes
+        self._backup_count = backup_count
+        self._file_handler: Optional[RotatingFileHandler] = None
+        self._file_handler_path: Optional[Path] = None
         self._progress: Dict[str, Any] = {
             "running": False,
             "stage": "idle",
@@ -30,32 +42,82 @@ class AppLogger:
         }
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
 
+    def _get_file_handler(self) -> RotatingFileHandler:
+        target_path = Path(self._log_file)
+        if self._file_handler is None or self._file_handler_path != target_path:
+            if self._file_handler is not None:
+                try:
+                    self._file_handler.close()
+                except Exception:
+                    pass
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                str(target_path),
+                maxBytes=self._max_bytes,
+                backupCount=self._backup_count,
+                encoding="utf-8",
+                delay=True,
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            self._file_handler = handler
+            self._file_handler_path = target_path
+        return self._file_handler
+
+    def _write_file_line(self, line: str):
+        with self._io_lock:
+            try:
+                handler = self._get_file_handler()
+                record = logging.LogRecord(
+                    name="MicrosoftRewards",
+                    level=logging.INFO,
+                    pathname="",
+                    lineno=0,
+                    msg=line,
+                    args=(),
+                    exc_info=None,
+                )
+                handler.emit(record)
+            except Exception:
+                pass
+
+    def close(self):
+        with self._io_lock:
+            if self._file_handler is not None:
+                try:
+                    self._file_handler.flush()
+                    self._file_handler.close()
+                except Exception:
+                    pass
+                self._file_handler = None
+                self._file_handler_path = None
+
     def log(self, message: str, level: str = "INFO", stage: str = "system"):
-        ts = datetime.now().strftime("%H:%M:%S")
-        full_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now()
+        ts = now.strftime("%H:%M:%S")
+        full_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+        lvl = level.upper()
+        msg_str = str(message)
+
         with self._lock:
             self._seq += 1
             entry = {
                 "seq": self._seq,
                 "ts": ts,
                 "full_ts": full_ts,
-                "level": level.upper(),
+                "level": lvl,
                 "stage": stage,
-                "message": str(message),
+                "message": msg_str,
             }
             self._entries.append(entry)
+            listeners = list(self._listeners)
+
+        # File I/O and console output stay completely outside self._lock
+        self._write_file_line(f"[{full_ts}] [{lvl}] [{stage}] {msg_str}")
+        if not getattr(sys, "frozen", False):
             try:
-                LOGS_DIR.mkdir(parents=True, exist_ok=True)
-                with open(self._log_file, "a", encoding="utf-8", errors="replace") as f:
-                    f.write(f"[{full_ts}] [{entry['level']}] [{stage}] {message}\n")
+                print(f"[{ts}] [{lvl}] {msg_str}", flush=True)
             except Exception:
                 pass
-            if not getattr(sys, "frozen", False):
-                try:
-                    print(f"[{ts}] [{entry['level']}] {message}", flush=True)
-                except Exception:
-                    pass
-            listeners = list(self._listeners)
 
         for cb in listeners:
             try:

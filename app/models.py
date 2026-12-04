@@ -19,6 +19,9 @@ class CardTask:
     is_punchcard: bool = False
     url: str = ""
     progress_text: str = ""
+    offer_id: str = ""
+    hash: str = ""
+    promotion_type: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -33,7 +36,7 @@ class SearchStatus:
     streak_target: int = 1
     streak_days: int = 0
     cooldown_detected: bool = False
-    source: str = "unknown"  # points_breakdown | dashboard_tile | fallback
+    source: str = "unknown"  # points_breakdown | dashboard_tile | api_getuserinfo | fallback
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -114,3 +117,6 @@ class DailySnapshot:
             "missing_tasks": list(self.missing_tasks),
             "notes": list(self.notes),
         }
+
+
+AccountSnapshot = DailySnapshot

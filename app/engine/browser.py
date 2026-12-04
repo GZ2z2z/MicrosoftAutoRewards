@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """
 Edge / Chrome WebDriver launcher with per-account isolated profile,
-safe lock cleanup, background-window placement (preserving native Edge telemetry),
-and human-like interaction utilities.
+exact profile-process matching, clean stealth configuration, non-intrusive
+on-screen background-window Z-order placement, and human-like interaction utilities.
 """
 
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import random
 import shutil
@@ -15,16 +16,38 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, List, Optional, Tuple
 
 import psutil
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.chrome.service import Service as ChromeService
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.edge.service import Service as EdgeService
 
 from app.logger import logger
+
+REALISTIC_WINDOW_SIZES: Tuple[Tuple[int, int], ...] = (
+    (1280, 800),
+    (1366, 768),
+    (1440, 900),
+    (1536, 864),
+)
+
+
+def get_profile_window_geometry(profile_dir: Path) -> Tuple[int, int, int, int]:
+    """
+    Deterministically derive a stable, realistic desktop window size and normal
+    on-screen coordinates (x in 60..140, y in 40..100) from profile_dir.
+    Avoids negative off-screen bot fingerprints while keeping per-profile stability.
+    """
+    key = _normalize_path_str(str(profile_dir.resolve()))
+    digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).digest()
+    width, height = REALISTIC_WINDOW_SIZES[digest[0] % len(REALISTIC_WINDOW_SIZES)]
+    pos_x = 60 + (digest[1] % 81)  # 60..140
+    pos_y = 40 + (digest[2] % 61)  # 40..100
+    return width, height, pos_x, pos_y
 
 
 def detect_available_browser() -> str:
@@ -52,17 +75,61 @@ def detect_available_browser() -> str:
     return "chrome"
 
 
+def _normalize_path_str(raw: str) -> str:
+    cleaned = (raw or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    try:
+        resolved = str(Path(cleaned).resolve())
+    except Exception:
+        resolved = os.path.abspath(cleaned)
+    norm = os.path.normcase(os.path.normpath(resolved))
+    # Strip trailing separator unless it's a drive root like c:\ or /
+    if len(norm) > 3 and norm.endswith(os.sep):
+        norm = norm.rstrip(os.sep)
+    return norm
+
+
+def _cmdline_matches_profile(cmdline: Optional[Iterable[str]], profile_dir: Path) -> bool:
+    """
+    Strictly parse browser command-line arguments and check exact equality of
+    --user-data-dir against profile_dir. Prevents substring collisions such as
+    profiles\\foo matching profiles\\foo_2.
+    """
+    if not cmdline:
+        return False
+    target = _normalize_path_str(str(profile_dir.resolve()))
+    if not target:
+        return False
+
+    args = list(cmdline)
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = (args[i] or "").strip().strip('"').strip("'")
+        low = arg.lower()
+        if low.startswith("--user-data-dir="):
+            val = arg.split("=", 1)[1]
+            if _normalize_path_str(val) == target:
+                return True
+        elif low == "--user-data-dir" and i + 1 < n:
+            val = args[i + 1]
+            if _normalize_path_str(val) == target:
+                return True
+            i += 1
+        i += 1
+    return False
+
+
 def _matching_profile_procs(profile_dir: Path):
-    """Yield live Edge/Chrome processes whose cmdline explicitly points to profile_dir."""
-    resolved = str(profile_dir.resolve()).lower()
+    """Yield live Edge/Chrome processes whose --user-data-dir exactly matches profile_dir."""
     target_names = {"msedge.exe", "chrome.exe", "msedge", "microsoft-edge", "chrome", "google-chrome"}
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").lower()
             if name not in target_names:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or []).lower()
-            if resolved and resolved in cmdline:
+            if _cmdline_matches_profile(proc.info.get("cmdline"), profile_dir):
                 yield proc
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
@@ -75,8 +142,8 @@ def is_profile_browser_running(profile_dir: Path) -> bool:
 
 def release_profile_locks(profile_dir: Path):
     """
-    Only terminate orphaned automation processes whose command line explicitly
-    references this exact profile_dir. Never touch the user's normal Edge windows.
+    Only terminate orphaned automation processes whose --user-data-dir exactly
+    matches this profile_dir. Never touch other accounts or the user's normal Edge windows.
     """
     procs = list(_matching_profile_procs(profile_dir))
     for proc in procs:
@@ -101,10 +168,63 @@ def release_profile_locks(profile_dir: Path):
                 pass
 
 
+def cleanup_driver_process(driver) -> None:
+    """
+    Safely quit WebDriver and ensure its msedgedriver/chromedriver service process
+    and any leftover child driver processes do not leak.
+    """
+    if driver is None:
+        return
+
+    svc_pid = None
+    tracked_procs: List[psutil.Process] = []
+    try:
+        svc_proc = getattr(getattr(driver, "service", None), "process", None)
+        if svc_proc and getattr(svc_proc, "pid", None):
+            svc_pid = svc_proc.pid
+            parent = psutil.Process(svc_pid)
+            tracked_procs.append(parent)
+            try:
+                tracked_procs.extend(parent.children(recursive=True))
+            except Exception:
+                pass
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        pass
+    except Exception:
+        pass
+
+    try:
+        driver.quit()
+    except Exception:
+        pass
+
+    # Clean up any surviving driver service process (msedgedriver.exe / chromedriver.exe)
+    still_alive: List[psutil.Process] = []
+    for proc in tracked_procs:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                proc.terminate()
+                still_alive.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if still_alive:
+        try:
+            _, alive = psutil.wait_procs(still_alive, timeout=1.5)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    pass
+        except Exception:
+            pass
+
+
 def send_browser_to_background(driver, browser_name: str = "msedge"):
     """
-    Push the non-headless Edge window off-screen and behind other windows with WS_EX_NOACTIVATE
-    so it never pops up or steals focus while keeping native Edge 30-min telemetry active.
+    Push the non-headless Edge window behind other windows (HWND_BOTTOM + SWP_NOACTIVATE
+    + WS_EX_NOACTIVATE) while keeping normal on-screen window coordinates and size so
+    native Edge browsing telemetry stays active without off-screen bot fingerprints.
     """
     if sys.platform != "win32":
         return
@@ -143,7 +263,7 @@ def send_browser_to_background(driver, browser_name: str = "msedge"):
             pid_val = ctypes.c_ulong(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
             if driver_pids and pid_val.value in driver_pids:
-                matched.append((hwnd, True))
+                matched.append(hwnd)
                 return True
             if not driver_pids and title:
                 length = user32.GetWindowTextLengthW(hwnd)
@@ -151,87 +271,92 @@ def send_browser_to_background(driver, browser_name: str = "msedge"):
                     buf = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buf, length + 1)
                     if title[:20] in buf.value:
-                        matched.append((hwnd, False))
+                        matched.append(hwnd)
             return True
 
         user32.EnumWindows(enum_cb, 0)
-        for hwnd, exact_pid in matched:
+        for hwnd in matched:
             try:
                 ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE)
             except Exception:
                 pass
-            if exact_pid:
-                user32.SetWindowPos(
-                    hwnd, HWND_BOTTOM, -2400, -2400, 0, 0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                )
-            else:
-                user32.SetWindowPos(
-                    hwnd, HWND_BOTTOM, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                )
+            user32.SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
     except Exception:
         pass
+
+
+def build_browser_options(
+    profile_dir: Path,
+    mode: str = "visible",
+    is_chrome: bool = False,
+):
+    """
+    Build clean desktop Edge/Chrome options free of server/bot container flags
+    and UA/Client-Hints mismatches.
+    NOTE: We intentionally do NOT disable msEdgeWallet/EdgeShopping/Sidebar/EntityExtraction
+    so Microsoft Edge native 30-minute browsing telemetry stays intact.
+    """
+    opts = ChromeOptions() if is_chrome else EdgeOptions()
+    width, height, pos_x, pos_y = get_profile_window_geometry(profile_dir)
+
+    opts.add_argument(f"--user-data-dir={profile_dir.resolve()}")
+    opts.add_argument(f"--window-size={width},{height}")
+    opts.add_argument("--lang=zh-CN")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_argument("--log-level=3")
+    opts.add_argument("--disable-notifications")
+    opts.add_argument("--no-first-run")
+    opts.add_argument("--no-default-browser-check")
+    opts.add_argument("--disk-cache-size=20971520")
+    opts.add_argument("--media-cache-size=10485760")
+    # Low-resource non-fingerprinting flags
+    opts.add_argument("--mute-audio")
+    opts.add_argument("--disable-sync")
+    opts.add_argument("--disable-translate")
+    opts.add_argument("--disable-default-apps")
+    opts.add_argument("--js-flags=--max-old-space-size=256")
+
+    if mode == "background_window":
+        opts.add_argument(f"--window-position={pos_x},{pos_y}")
+        opts.add_argument("--renderer-process-limit=2")
+    elif mode == "headless":
+        opts.add_argument("--headless=new")
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--renderer-process-limit=2")
+
+    # Never spoof a mismatched Edge --user-agent onto Chrome fallback:
+    # Chrome retains its own consistent native UA and Sec-CH-UA Client Hints.
+    return opts
 
 
 def create_driver(
     profile_dir: Path,
     mode: str = "visible",  # visible | background_window | headless
     engine: str = "edge",
+    stop_event=None,
 ):
     """
-    Launch Edge or Chrome WebDriver with isolated profile directory.
-    NOTE: We intentionally do NOT disable msEdgeWallet/EdgeShopping/Sidebar/EntityExtraction
-    so Microsoft Edge native 30-minute browsing telemetry stays intact.
+    Launch Edge (preferred) or Chrome WebDriver with isolated profile directory.
+    Rely cleanly on --disable-blink-features=AutomationControlled without detectable
+    own-property JS overrides on navigator.webdriver or document.hidden.
     """
     profile_dir.mkdir(parents=True, exist_ok=True)
     release_profile_locks(profile_dir)
 
-    chosen = engine.lower()
+    chosen = (engine or "edge").lower()
     if chosen == "auto":
         chosen = detect_available_browser()
-
-    def build_opts(is_chrome: bool):
-        opts = ChromeOptions() if is_chrome else EdgeOptions()
-        opts.add_argument(f"--user-data-dir={profile_dir.resolve()}")
-        opts.add_argument("--window-size=1024,720" if mode == "background_window" else "--window-size=1320,880")
-        opts.add_argument("--lang=zh-CN")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_experimental_option("useAutomationExtension", False)
-        opts.add_argument("--log-level=3")
-        opts.add_argument("--disable-notifications")
-        opts.add_argument("--disable-popup-blocking")
-        opts.add_argument("--no-first-run")
-        opts.add_argument("--no-default-browser-check")
-        opts.add_argument("--disk-cache-size=20971520")
-        opts.add_argument("--media-cache-size=10485760")
-        # Low-resource flags
-        opts.add_argument("--mute-audio")
-        opts.add_argument("--disable-sync")
-        opts.add_argument("--disable-translate")
-        opts.add_argument("--disable-default-apps")
-        opts.add_argument("--js-flags=--max-old-space-size=256")
-
-        if mode == "background_window":
-            opts.add_argument("--window-position=-2400,-2400")
-            opts.add_argument("--renderer-process-limit=2")
-        elif mode == "headless":
-            opts.add_argument("--headless=new")
-            opts.add_argument("--disable-gpu")
-            opts.add_argument("--disable-extensions")
-            opts.add_argument("--disable-component-extensions-with-background-pages")
-            opts.add_argument("--renderer-process-limit=2")
-
-        if is_chrome:
-            opts.add_argument(
-                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
-            )
-        return opts
 
     def build_service(is_chrome: bool):
         svc = ChromeService() if is_chrome else EdgeService()
@@ -240,76 +365,190 @@ def create_driver(
         return svc
 
     driver = None
+    effective_mode = mode
+
     if chosen == "chrome":
-        logger.info("正在启动 Google Chrome 浏览器驱动...", "browser")
-        driver = webdriver.Chrome(options=build_opts(is_chrome=True), service=build_service(is_chrome=True))
+        logger.info(f"正在启动 Google Chrome ({mode})...", "browser")
+        try:
+            driver = webdriver.Chrome(
+                options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
+                service=build_service(is_chrome=True),
+            )
+        except Exception as chrome_err:
+            if mode != "headless":
+                logger.warn(f"Chrome 窗口模式启动失败 ({chrome_err})，回退至无头模式...", "browser")
+                effective_mode = "headless"
+                driver = webdriver.Chrome(
+                    options=build_browser_options(profile_dir, mode="headless", is_chrome=True),
+                    service=build_service(is_chrome=True),
+                )
+            else:
+                raise
     else:
         try:
             logger.info(f"正在启动 Microsoft Edge ({mode})...", "browser")
-            driver = webdriver.Edge(options=build_opts(is_chrome=False), service=build_service(is_chrome=False))
+            driver = webdriver.Edge(
+                options=build_browser_options(profile_dir, mode=mode, is_chrome=False),
+                service=build_service(is_chrome=False),
+            )
         except Exception as edge_err:
-            logger.warn(f"Edge 启动失败 ({edge_err})，尝试切换 Chrome...", "browser")
-            driver = webdriver.Chrome(options=build_opts(is_chrome=True), service=build_service(is_chrome=True))
+            if mode != "headless":
+                logger.warn(f"Edge ({mode}) 创建窗口失败 ({edge_err})，尝试回退至 Edge 无头模式...", "browser")
+                try:
+                    effective_mode = "headless"
+                    driver = webdriver.Edge(
+                        options=build_browser_options(profile_dir, mode="headless", is_chrome=False),
+                        service=build_service(is_chrome=False),
+                    )
+                except Exception as edge_hl_err:
+                    logger.warn(f"Edge 无头模式亦失败 ({edge_hl_err})，尝试回退至原生 Chrome...", "browser")
+                    effective_mode = mode
+                    driver = webdriver.Chrome(
+                        options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
+                        service=build_service(is_chrome=True),
+                    )
+            else:
+                logger.warn(f"Edge 启动失败 ({edge_err})，尝试回退至原生 Chrome...", "browser")
+                driver = webdriver.Chrome(
+                    options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
+                    service=build_service(is_chrome=True),
+                )
 
     try:
         driver.set_page_load_timeout(45)
-        driver.execute_cdp_cmd(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {
-                "source": """
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                Object.defineProperty(document, 'hidden', { get: () => false });
-                Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
-                """
-            },
-        )
     except Exception:
         pass
 
-    if mode == "background_window":
-        time.sleep(0.8)
-        send_browser_to_background(driver)
+    if effective_mode == "background_window":
+        if not interruptible_sleep(random.uniform(0.6, 1.0), stop_event):
+            send_browser_to_background(driver)
 
     return driver
 
 
-def human_sleep(min_sec: float = 1.5, max_sec: float = 3.5, stop_event=None):
-    delay = random.uniform(min_sec, max_sec)
-    if stop_event is None:
-        time.sleep(delay)
-        return
-    end = time.time() + delay
-    while time.time() < end:
+def interruptible_sleep(seconds: float, stop_event=None) -> bool:
+    """
+    Sleep up to `seconds`, waking immediately if `stop_event` is set.
+    Returns True if interrupted by stop_event, False if full sleep completed.
+    """
+    secs = max(0.0, float(seconds))
+    if stop_event is not None:
         if stop_event.is_set():
-            return
-        time.sleep(min(0.25, max(0.0, end - time.time())))
+            return True
+        return bool(stop_event.wait(secs))
+    if secs > 0:
+        time.sleep(secs)
+    return False
 
 
-def simulate_scroll(driver, steps: int = 3, stop_event=None):
+def human_sleep(min_sec: float = 1.5, max_sec: float = 3.5, stop_event=None) -> bool:
+    if max_sec < min_sec:
+        min_sec, max_sec = max_sec, min_sec
+    delay = random.uniform(max(0.0, min_sec), max(0.0, max_sec))
+    return interruptible_sleep(delay, stop_event)
+
+
+def native_click(
+    driver,
+    element,
+    pause_range: Tuple[float, float] = (0.15, 0.45),
+    js_fallback: bool = True,
+    stop_event=None,
+) -> bool:
+    """
+    Scroll an element naturally into view and perform a trusted Selenium click
+    (ActionChains -> element.click()), using JS click only as explicit last-resort fallback.
+    """
+    if element is None or (stop_event and stop_event.is_set()):
+        return False
     try:
-        total_height = driver.execute_script("return Math.max(document.body.scrollHeight || 1200, 1200);")
-        step_height = max(180, total_height // max(1, steps + 1))
-        current = 0
-        for _ in range(steps):
+        driver.execute_script(
+            "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
+            element,
+        )
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return False
+
+    if human_sleep(pause_range[0], pause_range[1], stop_event):
+        return False
+
+    try:
+        ActionChains(driver).move_to_element(element).pause(random.uniform(0.08, 0.25)).click().perform()
+        return True
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return False
+
+    try:
+        element.click()
+        return True
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return False
+
+    if js_fallback and not (stop_event and stop_event.is_set()):
+        try:
+            driver.execute_script("arguments[0].click();", element)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def simulate_scroll(driver, steps: Optional[int] = None, stop_event=None):
+    """
+    Simulate natural human reading scroll with varied step counts, distances,
+    occasional slight upward re-read scrolls, and randomized pauses.
+    """
+    if stop_event and stop_event.is_set():
+        return
+    try:
+        metrics = driver.execute_script(
+            "return {h: Math.max(document.body.scrollHeight || 0, document.documentElement.scrollHeight || 1200, 900), "
+            "vh: window.innerHeight || 760, y: window.scrollY || 0};"
+        ) or {"h": 1400, "vh": 760, "y": 0}
+        total_height = int(metrics.get("h") or 1400)
+        viewport_h = max(360, int(metrics.get("vh") or 760))
+        current = int(metrics.get("y") or 0)
+        max_y = max(200, total_height - viewport_h)
+
+        actual_steps = random.randint(2, 5) if steps is None else max(1, int(steps) + random.choice([-1, 0, 0, 1]))
+        for idx in range(actual_steps):
             if stop_event and stop_event.is_set():
                 return
-            current += step_height + random.randint(-40, 60)
-            driver.execute_script(f"window.scrollTo({{top: {current}, behavior: 'smooth'}});")
-            time.sleep(random.uniform(0.4, 0.9))
-        driver.execute_script("window.scrollTo({top: 150, behavior: 'smooth'});")
-        time.sleep(0.35)
+            # Natural downward step proportional to viewport with jitter
+            delta = int(viewport_h * random.uniform(0.32, 0.78))
+            # Occasional small upward scroll mid-read like a real user glancing back
+            if idx > 0 and current > 280 and random.random() < 0.22:
+                current = max(0, current - random.randint(90, 260))
+            else:
+                current = min(max_y, current + delta)
+            driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", current)
+            if human_sleep(0.55, 1.65, stop_event):
+                return
+
+        # Occasionally scroll partially back up (non-deterministic position & pause)
+        if not (stop_event and stop_event.is_set()) and current > 300 and random.random() < 0.45:
+            back_y = random.randint(0, max(60, min(current - 80, int(viewport_h * 0.6))))
+            driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", back_y)
+            human_sleep(0.45, 1.25, stop_event)
     except Exception:
         pass
 
 
-def wait_for_document_ready(driver, timeout: float = 15.0):
+def wait_for_document_ready(driver, timeout: float = 15.0, stop_event=None) -> bool:
     end = time.time() + timeout
     while time.time() < end:
+        if stop_event and stop_event.is_set():
+            return False
         try:
             state = driver.execute_script("return document.readyState;")
             if state in ("interactive", "complete"):
                 return True
         except Exception:
-            pass
-        time.sleep(0.3)
+            if stop_event and stop_event.is_set():
+                return False
+        if interruptible_sleep(0.3, stop_event):
+            return False
     return False

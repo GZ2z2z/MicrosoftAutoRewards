@@ -5,6 +5,7 @@ Build script to package Microsoft Rewards Desktop into a standalone Windows .exe
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -47,40 +48,50 @@ def main():
         f"{icon_path};app/ui/assets",
         "--collect-all",
         "selenium",
-        "--hidden-import",
-        "selenium.webdriver.edge.webdriver",
-        "--hidden-import",
-        "selenium.webdriver.edge.service",
-        "--hidden-import",
-        "selenium.webdriver.edge.options",
-        "--hidden-import",
-        "selenium.webdriver.chrome.webdriver",
-        "--hidden-import",
-        "selenium.webdriver.chrome.service",
-        "--hidden-import",
-        "selenium.webdriver.chrome.options",
-        "--hidden-import",
-        "webview",
-        "--hidden-import",
-        "clr_loader",
-        "--hidden-import",
-        "pythonnet",
-        "--hidden-import",
-        "pystray",
-        "--hidden-import",
-        "pystray._win32",
-        "--hidden-import",
-        "PIL",
-        "--hidden-import",
-        "PIL.Image",
-        "--hidden-import",
-        "PIL.ImageDraw",
-        "--hidden-import",
-        "selenium",
-        "--hidden-import",
-        "cryptography",
-        str(ROOT / "main.py"),
     ]
+
+    if importlib.util.find_spec("curl_cffi") is not None:
+        cmd.extend(["--collect-all", "curl_cffi"])
+        cmd.extend(["--hidden-import", "curl_cffi", "--hidden-import", "curl_cffi.requests"])
+
+    hidden_imports = [
+        "selenium",
+        "selenium.webdriver.edge.webdriver",
+        "selenium.webdriver.edge.service",
+        "selenium.webdriver.edge.options",
+        "selenium.webdriver.chrome.webdriver",
+        "selenium.webdriver.chrome.service",
+        "selenium.webdriver.chrome.options",
+        "requests",
+        "certifi",
+        "cffi",
+        "psutil",
+        "cryptography",
+        "webview",
+        "clr_loader",
+        "pythonnet",
+        "pystray",
+        "pystray._win32",
+        "PIL",
+        "PIL.Image",
+        "PIL.ImageDraw",
+        "xml.etree.ElementTree",
+        "app.engine.rewards_api",
+        "app.engine.mobile_checkin",
+        "app.engine.inspector",
+        "app.engine.orchestrator",
+        "app.engine.browser",
+        "app.engine.searcher",
+        "app.engine.daily_tasks",
+        "app.engine.edge_browse",
+        "app.engine.solvers",
+        "app.engine.claimer",
+        "data.keywords",
+    ]
+    for mod in hidden_imports:
+        cmd.extend(["--hidden-import", mod])
+
+    cmd.append(str(ROOT / "main.py"))
 
     print("Running PyInstaller:", " ".join(cmd))
     res = subprocess.run(cmd, cwd=str(ROOT))

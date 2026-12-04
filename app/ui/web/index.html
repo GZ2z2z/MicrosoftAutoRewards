@@ -17,7 +17,7 @@
             <path d="M12 6.2L13.7 10.3L17.8 12L13.7 13.7L12 17.8L10.3 13.7L6.2 12L10.3 10.3L12 6.2Z" fill="#FFFFFF"/>
           </svg>
         </div>
-        <div>
+        <div class="brand-meta">
           <div class="brand-title">Rewards 助手</div>
           <div class="brand-sub">Desktop Automation</div>
         </div>
@@ -64,7 +64,7 @@
           <span class="status-chip" id="globalStatusChip">就绪</span>
         </div>
         <div class="topbar-actions">
-          <select class="account-select" id="topbarAccountSelect"></select>
+          <select class="account-select" id="topbarAccountSelect" aria-label="选择当前账号"></select>
           <button class="btn btn-ghost btn-sm" id="btnTopAddAccount" title="添加新的微软账号">+ 新增账号</button>
           <button class="btn btn-secondary btn-sm" id="btnTopLogin" title="在独立 Edge 窗口中登录当前账号">登录账号</button>
           <button class="btn btn-secondary" id="btnInspect">实时检测状态</button>
@@ -95,7 +95,7 @@
           <div class="hero-card">
             <div class="hero-label">每日连续打卡</div>
             <div class="hero-value" id="heroStreak">-- 天</div>
-            <div class="hero-sub" id="heroTodayGain">今日新增: --</div>
+            <div class="hero-sub" id="heroTodayGain">今日新增: +0 积分</div>
           </div>
           <div class="hero-card">
             <div class="hero-label">待领取积分</div>
@@ -128,14 +128,14 @@
           <div class="panel">
             <div class="panel-header">
               <h3>每日活动 (Daily Set)</h3>
-              <button class="btn btn-sm btn-secondary" onclick="runSingleModule('daily_set')">执行此项</button>
+              <button class="btn btn-sm btn-secondary js-run-module" data-module="daily_set">执行此项</button>
             </div>
             <div class="task-list" id="dailySetList"></div>
           </div>
           <div class="panel">
             <div class="panel-header">
               <h3>日常任务 (/earn 日常打卡)</h3>
-              <button class="btn btn-sm btn-secondary" onclick="runSingleModule('earn_tasks')">执行此项</button>
+              <button class="btn btn-sm btn-secondary js-run-module" data-module="earn_tasks">执行此项</button>
             </div>
             <div class="task-list" id="earnDailyList"></div>
           </div>
@@ -143,7 +143,7 @@
 
         <div class="panel mt-16">
           <div class="panel-header">
-            <h3>周期任务 / 活动任务 (Quests & Punch Cards)</h3>
+            <h3>周期任务 / 活动任务 (Quests &amp; Punch Cards)</h3>
           </div>
           <div class="task-list" id="punchCardList"></div>
         </div>
@@ -153,7 +153,8 @@
       <section class="view" id="view-accounts">
         <div class="panel">
           <div class="panel-header">
-            <h3>新增微软账号配置 (独立 Edge 配置文件隔离)</h3>
+            <h3>新增微软账号配置</h3>
+            <span class="panel-subtitle">独立 Edge 配置目录隔离</span>
           </div>
           <div class="guide-banner">
             <strong>多账号登录说明：</strong>每个账号拥有独立的 Edge 配置目录。点击「添加并打开 Edge 登录」后，Edge 窗口会<strong>一直保持打开、绝不自动关闭</strong>。若自动单点登录了默认主账号，请先在第一个标签页（<code>edge://settings/profiles</code>）点击<strong>注销</strong>，再登录您的目标微软账号，切换完成后自行手动关闭 Edge 窗口即可。
@@ -169,6 +170,7 @@
         <div class="panel mt-16">
           <div class="panel-header">
             <h3>已配置账号列表</h3>
+            <span class="panel-subtitle">勾选“定时启用”即可纳入每日自动调度</span>
           </div>
           <div class="accounts-list" id="accountsList"></div>
         </div>
@@ -176,103 +178,181 @@
 
       <!-- View 4: Schedule & Settings -->
       <section class="view" id="view-settings">
-        <div class="detail-columns">
+        <div class="settings-grid">
+          <!-- Card 1: Basic Scheduling -->
           <div class="panel">
-            <div class="panel-header"><h3>每日自动执行计划</h3></div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-title">开启每日无感自动打卡 (关软件也自动运行)</div>
-                <div class="setting-desc">保存后自动同步 Windows 后台隐藏计划任务，即使不打开本软件也会全静默零弹窗执行</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="cfgSchedEnabled" /><span class="slider"></span></label>
+            <div class="panel-header">
+              <h3>基础调度</h3>
+              <span class="panel-subtitle">每日自动执行时间与启动保护</span>
             </div>
             <div class="setting-row">
-              <div>
-                <div class="setting-title">每日执行时间 (24小时制)</div>
-                <div class="setting-desc">例如 08:30，到达时间后每小时静默自检一次，完成后零开销跳过</div>
+              <div class="setting-info">
+                <div class="setting-title">开启每日无感自动打卡</div>
+                <div class="setting-desc">保存后同步后台计划任务，到点自动执行未完成账号</div>
               </div>
-              <input type="time" id="cfgSchedTime" class="input input-sm" />
+              <div class="setting-control">
+                <label class="switch"><input type="checkbox" id="cfgSchedEnabled" /><span class="slider"></span></label>
+              </div>
             </div>
             <div class="setting-row">
-              <div>
-                <div class="setting-title">失败/冷却重试间隔 (分钟)</div>
-                <div class="setting-desc">触发必应搜索冷却或网络波动时的自动重试间隔</div>
+              <div class="setting-info">
+                <div class="setting-title">启动软件时自动补跑今日未完成任务</div>
+                <div class="setting-desc">默认关闭：手动打开软件时保持待机，不自动启动任务</div>
               </div>
-              <input type="number" id="cfgRetryMin" class="input input-sm" min="15" max="240" />
+              <div class="setting-control">
+                <label class="switch"><input type="checkbox" id="cfgAutoRunOnLaunch" /><span class="slider"></span></label>
+              </div>
             </div>
             <div class="setting-row">
-              <div>
-                <div class="setting-title">自动化浏览器运行模式</div>
-                <div class="setting-desc">默认完全无感静默运行，彻底不弹窗、不抢焦点</div>
+              <div class="setting-info">
+                <div class="setting-title">每日基准执行时间 (24小时制)</div>
+                <div class="setting-desc">结合右侧随机抖动触发，已完成账号零开销跳过</div>
               </div>
-              <select id="cfgEdgeMode" class="input input-sm">
-                <option value="headless">完全无感静默模式 (零弹窗推荐)</option>
-                <option value="background_window">后台隐藏窗口模式</option>
-                <option value="visible">前台可见窗口 (调试用)</option>
-              </select>
+              <div class="setting-control">
+                <input type="time" id="cfgSchedTime" class="input input-sm" />
+              </div>
             </div>
             <div class="setting-row">
-              <div>
-                <div class="setting-title">搜索防风控间隔 (秒)</div>
-                <div class="setting-desc">每次必应搜索之间的随机停留范围</div>
+              <div class="setting-info">
+                <div class="setting-title">失败 / 冷却重试间隔 (分钟)</div>
+                <div class="setting-desc">触发搜索冷却或网络波动后的自动重试间隔 (15~240)</div>
               </div>
-              <div class="range-pair">
-                <input type="number" id="cfgMinDelay" class="input input-xs" step="0.5" min="4" max="30" />
-                <span>~</span>
-                <input type="number" id="cfgMaxDelay" class="input input-xs" step="0.5" min="5" max="45" />
+              <div class="setting-control">
+                <input type="number" id="cfgRetryMin" class="input input-sm" min="15" max="240" step="1" />
               </div>
-            </div>
-            <div class="mt-16">
-              <button class="btn btn-primary" id="btnSaveSettings">保存计划与参数</button>
             </div>
           </div>
 
+          <!-- Card 2: Anti-Risk-Control Pacing -->
           <div class="panel">
-            <div class="panel-header"><h3>自动化任务开关与系统集成</h3></div>
-            <div class="toggle-grid">
-              <label class="check-item"><input type="checkbox" id="tskDailySet" /><span>每日活动 (Daily Set)</span></label>
-              <label class="check-item"><input type="checkbox" id="tskEarn" /><span>日常任务与周期打卡 (/earn)</span></label>
-              <label class="check-item"><input type="checkbox" id="tskMobile" /><span>移动应用每日签到 (免手机)</span></label>
-              <label class="check-item"><input type="checkbox" id="tskEdge" /><span>Edge 30 分钟浏览打卡</span></label>
-              <label class="check-item"><input type="checkbox" id="tskSearch" /><span>必应桌面搜索 (实时适配上限)</span></label>
-              <label class="check-item"><input type="checkbox" id="tskClaim" /><span>任务结束后自动领取积分</span></label>
+            <div class="panel-header">
+              <h3>防风控节奏</h3>
+              <span class="panel-subtitle">单机同 IP 多账号安全间隔</span>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">每日随机启动抖动 (分钟)</div>
+                <div class="setting-desc">在基准时间后随机延迟 0~N 分钟，避免每天整点机械触发</div>
+              </div>
+              <div class="setting-control">
+                <input type="number" id="cfgRandomJitter" class="input input-sm" min="0" max="180" step="1" />
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">多账号同 IP 冷却间隔 (分钟)</div>
+                <div class="setting-desc">连续调度多个账号时自动穿插随机冷却等待 (推荐 8~20)</div>
+              </div>
+              <div class="setting-control">
+                <div class="range-pair">
+                  <input type="number" id="cfgAccountGapMin" class="input input-xs" min="0" max="120" step="1" aria-label="最小冷却分钟" />
+                  <span class="range-sep">~</span>
+                  <input type="number" id="cfgAccountGapMax" class="input input-xs" min="0" max="180" step="1" aria-label="最大冷却分钟" />
+                </div>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">必应搜索防风控间隔 (秒)</div>
+                <div class="setting-desc">每次搜索之间的随机停留范围，模拟自然阅读节奏 (建议 20~45)</div>
+              </div>
+              <div class="setting-control">
+                <div class="range-pair">
+                  <input type="number" id="cfgMinDelay" class="input input-xs" step="1" min="5" max="120" aria-label="最小搜索间隔秒" />
+                  <span class="range-sep">~</span>
+                  <input type="number" id="cfgMaxDelay" class="input input-xs" step="1" min="5" max="120" aria-label="最大搜索间隔秒" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 3: Browser & API + Task Toggles -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3>浏览器与接口</h3>
+              <span class="panel-subtitle">运行模式与自动化模块开关</span>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">API 优先零浏览器检测</div>
+                <div class="setting-desc">优先通过加密会话与 DAPI 直查状态，减少浏览器启动次数</div>
+              </div>
+              <div class="setting-control">
+                <label class="switch"><input type="checkbox" id="cfgApiFirstInspect" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">自动化浏览器运行模式</div>
+                <div class="setting-desc">全流程保持单一指纹模式不中途切换，推荐后台无打扰窗口</div>
+              </div>
+              <div class="setting-control">
+                <select id="cfgEdgeMode" class="input select-md">
+                  <option value="background_window">后台无打扰窗口 (推荐)</option>
+                  <option value="headless">无窗口静默模式</option>
+                  <option value="visible">前台可见窗口 (调试)</option>
+                </select>
+              </div>
             </div>
 
-            <hr class="divider" />
+            <div class="sub-section-title">启用的自动化任务模块</div>
+            <div class="toggle-grid">
+              <label class="check-item"><input type="checkbox" id="tskDailySet" /><span>每日活动 (Daily Set)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskEarn" /><span>日常任务与周期打卡</span></label>
+              <label class="check-item"><input type="checkbox" id="tskMobile" /><span>移动应用签到 (免手机)</span></label>
+              <label class="check-item"><input type="checkbox" id="tskEdge" /><span>Edge 30 分钟浏览打卡</span></label>
+              <label class="check-item"><input type="checkbox" id="tskSearch" /><span>必应桌面搜索</span></label>
+              <label class="check-item"><input type="checkbox" id="tskClaim" /><span>任务结束后自动领分</span></label>
+            </div>
+          </div>
 
+          <!-- Card 4: System Maintenance & Integration -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3>系统维护与集成</h3>
+              <span class="panel-subtitle">立即生效的系统选项与缓存清理</span>
+            </div>
             <div class="setting-row">
-              <div>
+              <div class="setting-info">
                 <div class="setting-title">Windows 计划任务后台托管</div>
                 <div class="setting-desc" id="winTaskDesc">即使未打开主窗口，也能到点静默执行</div>
               </div>
-              <div class="btn-group">
-                <button class="btn btn-sm btn-secondary" id="btnInstallWinTask">安装任务</button>
-                <button class="btn btn-sm btn-ghost" id="btnUninstallWinTask">卸载</button>
+              <div class="setting-control">
+                <div class="btn-group">
+                  <button class="btn btn-sm btn-secondary" id="btnInstallWinTask">安装任务</button>
+                  <button class="btn btn-sm btn-ghost" id="btnUninstallWinTask">卸载</button>
+                </div>
               </div>
             </div>
-
             <div class="setting-row">
-              <div>
+              <div class="setting-info">
                 <div class="setting-title">开机自动最小化启动至托盘</div>
-                <div class="setting-desc">随系统开机启动，常驻右下角托盘图标</div>
+                <div class="setting-desc">随 Windows 开机启动，常驻右下角托盘图标</div>
               </div>
-              <label class="switch"><input type="checkbox" id="cfgStartup" /><span class="slider"></span></label>
+              <div class="setting-control">
+                <label class="switch"><input type="checkbox" id="cfgStartup" /><span class="slider"></span></label>
+              </div>
             </div>
-
             <div class="setting-row">
-              <div>
-                <div class="setting-title">关闭主窗口时最小化到系统托盘（立即生效）</div>
-                <div class="setting-desc">取消勾选后点击右上角 × 将直接完全退出程序</div>
+              <div class="setting-info">
+                <div class="setting-title">关闭主窗口时最小化到系统托盘</div>
+                <div class="setting-desc">立即生效；取消后点击右上角 × 将直接退出程序</div>
               </div>
-              <label class="switch"><input type="checkbox" id="cfgMinToTray" /><span class="slider"></span></label>
+              <div class="setting-control">
+                <label class="switch"><input type="checkbox" id="cfgMinToTray" /><span class="slider"></span></label>
+              </div>
             </div>
-
             <hr class="divider" />
             <div class="btn-group">
-              <button class="btn btn-secondary" id="btnCleanCache">深度清理浏览器缓存 (保留登录)</button>
+              <button class="btn btn-secondary" id="btnCleanCache">安全清理浏览器缓存 (保留登录与钱包)</button>
               <button class="btn btn-ghost" id="btnOpenLogsDir">打开日志目录</button>
             </div>
           </div>
+        </div>
+
+        <div class="settings-save-bar">
+          <div class="settings-save-note">修改「基础调度」「防风控节奏」「浏览器与接口」后，请点击右侧按钮保存并同步计划任务。</div>
+          <button class="btn btn-primary" id="btnSaveSettings">保存计划与防风控参数</button>
         </div>
       </section>
 

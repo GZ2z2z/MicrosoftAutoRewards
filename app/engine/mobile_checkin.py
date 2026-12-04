@@ -1,25 +1,33 @@
 # -*- coding: utf-8 -*-
 """
-Mobile App Check-in (移动应用 签到: 1/1) automation via Microsoft Rewards DAPI.
-Bootstraps OAuth2 token seamlessly from the logged-in Edge session and refreshes
-automatically on subsequent days without needing a phone.
+Mobile App Check-in & Read-to-Earn automation via Microsoft Rewards DAPI.
+100% browser-free whenever OAuth token is cached/refreshable; single authoritative
+country/app identity per account to prevent Microsoft Rewards risk-control triggers.
 """
 
 from __future__ import annotations
 
-import json
+import random
 import re
 import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
-from app.config import get_mobile_oauth_file, resolve_profile_dir
-from app.engine.inspector import DASHBOARD_URL, RewardsInspector
+from app.config import (
+    atomic_write_json,
+    get_mobile_device_file,
+    get_mobile_oauth_file,
+    load_config,
+    resolve_profile_dir,
+)
+from app.engine.rewards_api import (
+    create_http_session,
+    read_encrypted_json,
+    write_encrypted_json,
+)
 from app.logger import logger
 
 CLIENT_ID = "0000000040170455"
@@ -30,37 +38,173 @@ TOKEN_URL = "https://login.live.com/oauth20_token.srf"
 DAPI_ME = "https://prod.rewardsplatform.microsoft.com/dapi/me"
 DAPI_ACTIVITIES = "https://prod.rewardsplatform.microsoft.com/dapi/me/activities"
 
-MOBILE_UA = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36 BingSapphire/32.2.430730002"
-)
 MOBILE_APP_ID = "SAAndroid/32.2.430730002"
+MOBILE_PARTNER_ID = "startapp"
 
-BING_MOBILE_UA = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36 BingSearch/29.7.420920001"
-)
-BING_MOBILE_APP_ID = "BingAndroid/29.7.420920001"
+_DEVICE_TEMPLATES: List[Tuple[str, str, str]] = [
+    ("23127PN0CC", "14", "134.0.6998.135"),   # Xiaomi 14
+    ("2210132C", "14", "133.0.6943.137"),     # Xiaomi 13 Pro
+    ("PHZ110", "14", "134.0.6998.108"),       # OPPO Find X7
+    ("V2309A", "14", "133.0.6943.121"),       # vivo X100
+    ("PJD110", "14", "134.0.6998.135"),       # OnePlus 12
+    ("BVL-AN00", "14", "133.0.6943.137"),     # HONOR Magic6
+    ("SM-S9110", "14", "134.0.6998.108"),     # Samsung S23 CN
+    ("SM-S9210", "14", "134.0.6998.135"),     # Samsung S24 CN
+    ("2311DRK48C", "14", "133.0.6943.121"),   # Redmi K70
+    ("Pixel 8", "14", "134.0.6998.135"),      # Google Pixel 8
+]
+
+_COUNTRY_LANGUAGE_MAP: Dict[str, str] = {
+    "cn": "zh-hans",
+    "tw": "zh-hant",
+    "hk": "zh-hant",
+    "mo": "zh-hant",
+    "sg": "en-sg",
+    "jp": "ja-jp",
+    "kr": "ko-kr",
+    "us": "en-us",
+    "gb": "en-gb",
+    "uk": "en-gb",
+    "ca": "en-ca",
+    "au": "en-au",
+    "de": "de-de",
+    "fr": "fr-fr",
+    "es": "es-es",
+    "it": "it-it",
+    "br": "pt-br",
+    "in": "en-in",
+}
+
+
+def language_for_country(country: str) -> str:
+    """Map an authoritative 2-letter Rewards country code to its matching X-Rewards-Language."""
+    code = (country or "cn").strip().lower()
+    return _COUNTRY_LANGUAGE_MAP.get(code, "en-us")
+
+
+def _accept_language_for_country(country: str) -> str:
+    lang = language_for_country(country)
+    if lang == "zh-hans":
+        return "zh-CN,zh;q=0.9,en;q=0.8"
+    if lang == "zh-hant":
+        return "zh-TW,zh;q=0.9,en;q=0.8"
+    return f"{lang},en;q=0.9"
+
+
+def get_or_create_mobile_device_profile(account: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """
+    Load or stably generate a per-account Android device fingerprint persisted in
+    <profile_dir>/mobile_device.json so accounts on the same host don't share identical headers.
+    """
+    dev_file: Optional[Path] = None
+    if account:
+        try:
+            dev_file = get_mobile_device_file(account)
+            if dev_file.exists():
+                import json
+
+                loaded = json.loads(dev_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("user_agent")
+                    and loaded.get("device_id")
+                    and loaded.get("model")
+                ):
+                    loaded.setdefault("app_id", MOBILE_APP_ID)
+                    return loaded
+        except Exception:
+            pass
+
+    model, android_ver, chrome_ver = random.choice(_DEVICE_TEMPLATES)
+    sapphire_ver = MOBILE_APP_ID.split("/", 1)[-1]
+    ua = (
+        f"Mozilla/5.0 (Linux; Android {android_ver}; {model}) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{chrome_ver} Mobile Safari/537.36 BingSapphire/{sapphire_ver}"
+    )
+    profile = {
+        "model": model,
+        "android_version": android_ver,
+        "chrome_version": chrome_ver,
+        "app_id": MOBILE_APP_ID,
+        "device_id": str(uuid.uuid4()),
+        "user_agent": ua,
+    }
+    if dev_file is not None:
+        try:
+            atomic_write_json(dev_file, profile)
+        except Exception as e:
+            logger.warn(f"保存移动设备配置失败: {e}", "mobile")
+    return profile
+
+
+def _build_oauth_headers(device_profile: Dict[str, str], country: str = "cn") -> Dict[str, str]:
+    return {
+        "User-Agent": device_profile["user_agent"],
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": _accept_language_for_country(country),
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+
+
+def _build_mobile_headers(
+    access_token: str,
+    device_profile: Dict[str, str],
+    country: str = "cn",
+) -> Dict[str, str]:
+    c_low = (country or "cn").strip().lower()
+    return {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Accept": "application/json",
+        "Accept-Language": _accept_language_for_country(c_low),
+        "User-Agent": device_profile["user_agent"],
+        "X-Rewards-AppId": device_profile.get("app_id", MOBILE_APP_ID),
+        "X-Rewards-PartnerId": MOBILE_PARTNER_ID,
+        "X-Rewards-DeviceId": device_profile["device_id"],
+        "X-Rewards-IsMobile": "true",
+        "X-Rewards-Country": c_low,
+        "X-Rewards-Language": language_for_country(c_low),
+    }
 
 
 def _load_token_cache(token_path: Path) -> Dict[str, Any]:
-    if not token_path.exists():
-        return {}
+    data = read_encrypted_json(token_path, migrate=True, default={})
+    return data if isinstance(data, dict) else {}
+
+
+def _save_token_cache(token_path: Path, data: Dict[str, Any]) -> None:
+    write_encrypted_json(token_path, data)
+
+
+def _interruptible_sleep(seconds: float, stop_event=None) -> bool:
+    """Sleep for `seconds` while waking promptly on stop_event. Returns False if stopped."""
+    remaining = max(0.0, float(seconds))
+    if remaining <= 0:
+        return not (stop_event and stop_event.is_set())
+    if stop_event is not None and hasattr(stop_event, "wait"):
+        # Wait in short intervals so Ctrl+C / stop events respond promptly
+        deadline = time.monotonic() + remaining
+        while True:
+            if stop_event.is_set():
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            stop_event.wait(min(0.5, left))
+    else:
+        time.sleep(remaining)
+        return True
+
+
+def _exchange_refresh_token(
+    refresh_token: str,
+    device_profile: Dict[str, str],
+    session=None,
+) -> Optional[Dict[str, Any]]:
+    own_session = session is None
+    sess = session or create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
     try:
-        data = json.loads(token_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_token_cache(token_path: Path, data: Dict[str, Any]):
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _exchange_refresh_token(refresh_token: str) -> Optional[Dict[str, Any]]:
-    try:
-        resp = requests.post(
+        resp = sess.post(
             TOKEN_URL,
             data={
                 "client_id": CLIENT_ID,
@@ -69,24 +213,41 @@ def _exchange_refresh_token(refresh_token: str) -> Optional[Dict[str, Any]]:
                 "grant_type": "refresh_token",
                 "redirect_uri": REDIRECT_URI,
             },
+            headers=_build_oauth_headers(device_profile),
             timeout=20,
         )
         if resp.status_code == 200:
             payload = resp.json()
-            if payload.get("access_token"):
+            if isinstance(payload, dict) and payload.get("access_token"):
+                # Preserve existing refresh_token if OAuth server omits it on refresh
+                if not payload.get("refresh_token"):
+                    payload["refresh_token"] = refresh_token
                 payload["expires_at"] = time.time() + int(payload.get("expires_in", 3600))
                 return payload
         logger.warn(f"Refresh token 刷新返回状态 {resp.status_code}", "mobile")
     except Exception as e:
         logger.warn(f"Refresh token 刷新失败: {e}", "mobile")
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
     return None
 
 
-def _bootstrap_oauth_via_driver(driver) -> Optional[Dict[str, Any]]:
+def _bootstrap_oauth_via_driver(
+    driver,
+    device_profile: Dict[str, str],
+    stop_event=None,
+    session=None,
+) -> Optional[Dict[str, Any]]:
     """
-    Use the authenticated Edge WebDriver session to obtain OAuth authorization code
-    and exchange for access_token + refresh_token.
+    Use the authenticated Edge WebDriver session to obtain an OAuth authorization code
+    and exchange it for access_token + refresh_token using realistic mobile headers.
     """
+    if stop_event and stop_event.is_set():
+        return None
     logger.info("首次初始化移动应用 OAuth 凭据，正在从当前 Edge 登录态获取授权...", "mobile")
     params = urllib.parse.urlencode(
         {
@@ -97,26 +258,43 @@ def _bootstrap_oauth_via_driver(driver) -> Optional[Dict[str, Any]]:
         }
     )
     url = f"{AUTH_URL}?{params}"
-    main_win = driver.current_window_handle
-    before = set(driver.window_handles)
-    driver.execute_script("window.open(arguments[0], '_blank');", url)
-    time.sleep(2.0)
-    new_ws = set(driver.window_handles) - before
-    if new_ws:
-        driver.switch_to.window(list(new_ws)[0])
+    try:
+        main_win = driver.current_window_handle
+        before = set(driver.window_handles)
+        driver.execute_script("window.open(arguments[0], '_blank');", url)
+    except Exception as e:
+        if not (stop_event and stop_event.is_set()):
+            logger.warn(f"打开移动应用 OAuth 授权页异常: {e}", "mobile")
+        return None
+    if not _interruptible_sleep(2.0, stop_event):
+        return None
+    try:
+        new_ws = set(driver.window_handles) - before
+        if new_ws:
+            driver.switch_to.window(list(new_ws)[0])
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return None
+        new_ws = set()
 
     code = None
     try:
         end = time.time() + 30
         while time.time() < end:
-            cur = driver.current_url or ""
+            if stop_event and stop_event.is_set():
+                return None
+            try:
+                cur = driver.current_url or ""
+            except Exception:
+                if stop_event and stop_event.is_set():
+                    return None
+                break
             if cur.startswith(REDIRECT_URI) or "code=" in cur:
                 parsed = urllib.parse.urlparse(cur)
                 qs = urllib.parse.parse_qs(parsed.query)
                 if "code" in qs and qs["code"]:
                     code = qs["code"][0]
                     break
-            # Auto-click consent "Yes/Accept/继续/是" button if Microsoft asks permission
             try:
                 driver.execute_script(
                     """
@@ -129,26 +307,37 @@ def _bootstrap_oauth_via_driver(driver) -> Optional[Dict[str, Any]]:
                     """
                 )
             except Exception:
-                pass
-            time.sleep(1.0)
+                if stop_event and stop_event.is_set():
+                    return None
+            if not _interruptible_sleep(1.0, stop_event):
+                return None
     finally:
-        if new_ws:
+        if not (stop_event and stop_event.is_set()):
+            if new_ws:
+                try:
+                    driver.close()
+                except Exception:
+                    pass
             try:
-                driver.close()
+                driver.switch_to.window(main_win)
             except Exception:
-                pass
-        try:
-            driver.switch_to.window(main_win)
-        except Exception:
-            if driver.window_handles:
-                driver.switch_to.window(driver.window_handles[0])
+                try:
+                    if driver.window_handles:
+                        driver.switch_to.window(driver.window_handles[0])
+                except Exception:
+                    pass
+
+    if stop_event and stop_event.is_set():
+        return None
 
     if not code:
         logger.warn("未能自动提取移动应用 OAuth 授权码 (可能需要手动同意授权)。", "mobile")
         return None
 
+    own_session = session is None
+    sess = session or create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
     try:
-        resp = requests.post(
+        resp = sess.post(
             TOKEN_URL,
             data={
                 "client_id": CLIENT_ID,
@@ -156,60 +345,61 @@ def _bootstrap_oauth_via_driver(driver) -> Optional[Dict[str, Any]]:
                 "grant_type": "authorization_code",
                 "redirect_uri": REDIRECT_URI,
             },
+            headers=_build_oauth_headers(device_profile),
             timeout=20,
         )
         if resp.status_code == 200:
             payload = resp.json()
-            if payload.get("access_token"):
+            if isinstance(payload, dict) and payload.get("access_token"):
                 payload["expires_at"] = time.time() + int(payload.get("expires_in", 3600))
                 logger.success("移动应用 OAuth 凭据初始化成功！", "mobile")
                 return payload
         logger.warn(f"OAuth token 交换失败 ({resp.status_code}): {resp.text[:200]}", "mobile")
     except Exception as e:
         logger.warn(f"OAuth token 交换异常: {e}", "mobile")
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
     return None
 
 
-def ensure_access_token(driver, account: Dict[str, Any]) -> Optional[str]:
-    acc_id = account.get("id", "default")
+def ensure_access_token(
+    driver,
+    account: Dict[str, Any],
+    force_refresh: bool = False,
+    device_profile: Optional[Dict[str, str]] = None,
+    stop_event=None,
+    session=None,
+) -> Optional[str]:
+    acc_id = (account or {}).get("id", "default")
     prof_dir = resolve_profile_dir(account) if account else None
     token_path = get_mobile_oauth_file(acc_id, prof_dir)
     cache = _load_token_cache(token_path)
+    dev = device_profile or get_or_create_mobile_device_profile(account)
 
-    if cache.get("access_token") and time.time() < float(cache.get("expires_at", 0)) - 300:
-        return cache["access_token"]
+    if (
+        not force_refresh
+        and cache.get("access_token")
+        and time.time() < float(cache.get("expires_at", 0)) - 300
+    ):
+        return str(cache["access_token"])
 
     if cache.get("refresh_token"):
-        refreshed = _exchange_refresh_token(cache["refresh_token"])
+        refreshed = _exchange_refresh_token(str(cache["refresh_token"]), dev, session=session)
         if refreshed:
             _save_token_cache(token_path, refreshed)
-            return refreshed["access_token"]
+            return str(refreshed["access_token"])
 
     if driver is not None:
-        fresh = _bootstrap_oauth_via_driver(driver)
+        fresh = _bootstrap_oauth_via_driver(driver, dev, stop_event=stop_event, session=session)
         if fresh:
             _save_token_cache(token_path, fresh)
-            return fresh["access_token"]
+            return str(fresh["access_token"])
 
     return None
-
-
-def _build_mobile_headers(
-    access_token: str,
-    country: str = "cn",
-    app_mode: str = "startapp",
-) -> Dict[str, str]:
-    is_bing = app_mode == "bingapp"
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json; charset=UTF-8",
-        "User-Agent": BING_MOBILE_UA if is_bing else MOBILE_UA,
-        "X-Rewards-AppId": BING_MOBILE_APP_ID if is_bing else MOBILE_APP_ID,
-        "X-Rewards-PartnerId": "bingapp" if is_bing else "startapp",
-        "X-Rewards-IsMobile": "true",
-        "X-Rewards-Country": country.lower(),
-        "X-Rewards-Language": "zh-hans",
-    }
 
 
 def _is_same_local_date(iso_str: str) -> bool:
@@ -229,62 +419,224 @@ def _is_same_local_date(iso_str: str) -> bool:
         return raw.startswith(datetime.now().strftime("%Y-%m-%d"))
 
 
-def _fetch_dapi_me(access_token: str, country: str = "cn") -> Dict[str, Any]:
-    headers = _build_mobile_headers(access_token, country)
-    resp = requests.get(
-        DAPI_ME,
-        params={"channel": "SAAndroid", "options": "613"},
-        headers=headers,
-        timeout=20,
-    )
-    if resp.status_code == 200:
-        return resp.json()
-    logger.warn(f"DAPI /me 请求返回 {resp.status_code}: {resp.text[:200]}", "mobile")
-    return {}
-
-
-def _detect_dashboard_shop_country(driver) -> str:
-    """Detect current market 2-letter code from /redeem/<cc> link on /dashboard."""
-    if driver is None:
-        return ""
+def _fetch_dapi_me(
+    access_token: str,
+    device_profile: Dict[str, str],
+    country: str = "cn",
+    session=None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Fetch /dapi/me safely; returns (status_code, json_dict)."""
+    own_session = session is None
+    headers = _build_mobile_headers(access_token, device_profile, country=country)
+    sess = session or create_http_session(impersonate="chrome", headers=headers)
     try:
-        hrefs = driver.execute_script(
-            "return Array.from(document.querySelectorAll('a[href*=\"/redeem/\"]')).map(a => a.getAttribute('href') || '');"
-        ) or []
-        for h in hrefs:
-            m = re.search(r"/redeem/([a-z]{2})(?:\b|[/?#])", str(h), re.I)
-            if m:
-                code = m.group(1).lower()
-                if code not in ("sk", "or"):  # ignore /redeem/sku or orderhistory prefixes
-                    return code
+        resp = sess.get(
+            DAPI_ME,
+            params={"channel": "SAAndroid", "options": "613"},
+            headers=headers,
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+                return 200, (data if isinstance(data, dict) else {})
+            except Exception as e:
+                logger.warn(f"DAPI /me 响应 JSON 解析失败: {e}", "mobile")
+                return 200, {}
+        logger.warn(f"DAPI /me 请求返回 {resp.status_code}: {resp.text[:200]}", "mobile")
+        return resp.status_code, {}
+    except Exception as e:
+        logger.warn(f"DAPI /me 请求异常: {e}", "mobile")
+        return 0, {}
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
+def _fetch_dapi_me_with_refresh(
+    driver,
+    account: Dict[str, Any],
+    device_profile: Dict[str, str],
+    country: str = "cn",
+    stop_event=None,
+    session=None,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Obtain access token and fetch /dapi/me.
+    Handles HTTP 401 BEFORE reading promotions by forcing token refresh and re-fetching /dapi/me.
+    """
+    if stop_event and stop_event.is_set():
+        return None, {}
+
+    token = ensure_access_token(
+        driver,
+        account,
+        force_refresh=False,
+        device_profile=device_profile,
+        stop_event=stop_event,
+        session=session,
+    )
+    if not token or (stop_event and stop_event.is_set()):
+        return None, {}
+
+    status_code, me_data = _fetch_dapi_me(token, device_profile, country=country, session=session)
+    if status_code == 401 and not (stop_event and stop_event.is_set()):
+        logger.info("DAPI /me 返回 401，正在刷新 OAuth Token 并重新拉取账户状态...", "mobile")
+        token = ensure_access_token(
+            driver,
+            account,
+            force_refresh=True,
+            device_profile=device_profile,
+            stop_event=stop_event,
+            session=session,
+        )
+        if not token or (stop_event and stop_event.is_set()):
+            return None, {}
+        status_code, me_data = _fetch_dapi_me(token, device_profile, country=country, session=session)
+
+    if status_code != 200 or not me_data:
+        return token, {}
+    return token, me_data
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(val))
     except Exception:
-        pass
-    return ""
+        return default
 
 
-def _detect_exit_ip_country() -> str:
-    """Best-effort fast exit IP 2-letter country code lookup."""
-    for url, is_json in (
-        ("https://api.country.is", True),
-        ("https://ipinfo.io/country", False),
-    ):
-        try:
-            r = requests.get(url, timeout=2.5)
-            if r.status_code == 200:
-                code = (r.json().get("country", "") if is_json else r.text).strip().lower()
-                if len(code) == 2 and code.isalpha():
-                    return code
-        except Exception:
+def _parse_dapi_me_summary(me_data: Dict[str, Any], oauth_ready: bool = True) -> Dict[str, Any]:
+    """Parse /dapi/me payload into structured country, check-in, and Read-to-Earn fields."""
+    resp_obj = me_data.get("response") if isinstance(me_data.get("response"), dict) else me_data
+    if not isinstance(resp_obj, dict):
+        resp_obj = {}
+
+    profile = resp_obj.get("profile") or {}
+    profile_attrs = profile.get("attributes") or {}
+    country = str(
+        profile_attrs.get("country")
+        or resp_obj.get("country")
+        or "cn"
+    ).strip().lower() or "cn"
+
+    balance = _safe_int(resp_obj.get("balance"), 0)
+    promos = resp_obj.get("promotions") or []
+    if not isinstance(promos, list):
+        promos = []
+
+    checkin_found = False
+    checkin_offer_id = ""
+    checkin_done = False
+    checkin_streak = 0
+
+    read_found = False
+    read_offer_id = ""
+    read_cur = 0
+    read_max = 0
+    read_done = False
+
+    for p in promos:
+        if not isinstance(p, dict):
             continue
-    return ""
+        attrs = p.get("attributes") or {}
+        name = str(p.get("name") or "")
+        offer_id = str(attrs.get("offerid") or "")
+        promo_type = str(attrs.get("type") or "").lower()
+
+        if promo_type == "checkin" or "dailycheckin" in name.lower() or "dailycheckin" in offer_id.lower():
+            checkin_found = True
+            if offer_id and not checkin_offer_id:
+                checkin_offer_id = offer_id
+            prog = _safe_int(attrs.get("progress"), 0)
+            if prog > checkin_streak:
+                checkin_streak = prog
+            lu = str(attrs.get("last_updated") or "")
+            if _is_same_local_date(lu) or str(attrs.get("complete", "")).lower() == "true":
+                checkin_done = True
+
+        if "readarticle" in offer_id.lower() or "readarticle" in name.lower():
+            read_found = True
+            if offer_id and not read_offer_id:
+                read_offer_id = offer_id
+            p_cur = _safe_int(attrs.get("progress"), 0)
+            p_max = _safe_int(attrs.get("max"), 0)
+            read_cur = max(read_cur, p_cur)
+            read_max = max(read_max, p_max)
+            if str(attrs.get("complete", "")).lower() == "true" or (p_max > 0 and p_cur >= p_max):
+                read_done = True
+
+    return {
+        "oauth_ready": oauth_ready,
+        "country": country,
+        "balance": balance,
+        "checkin_available": checkin_found,
+        "checkin_offer_id": checkin_offer_id,
+        "checkin_completed": checkin_done,
+        "checkin_current": 1 if checkin_done else 0,
+        "checkin_target": 1,
+        "checkin_streak": checkin_streak,
+        "read_to_earn_available": read_found,
+        "read_to_earn_offer_id": read_offer_id,
+        "read_to_earn_current": read_cur,
+        "read_to_earn_max": read_max,
+        "read_to_earn_completed": read_done,
+        "raw": resp_obj,
+    }
 
 
-def _post_type_103(access_token: str, country: str, app_mode: str = "startapp") -> tuple[int, int, str]:
-    """Send type=103 mobile daily streak heartbeat and return (status_code, activity_p, preview)."""
-    headers = _build_mobile_headers(access_token, country, app_mode=app_mode)
+def fetch_dapi_summary(account: Dict[str, Any], stop_event=None) -> Optional[Dict[str, Any]]:
+    """
+    Browser-free DAPI /dapi/me summary for ApiRewardsInspector and RewardsInspector.
+    Returns None cleanly if OAuth token is not cached or DAPI cannot be reached.
+    """
+    if not account or (stop_event and stop_event.is_set()):
+        return None
+    acc_id = account.get("id", "default")
+    try:
+        prof_dir = resolve_profile_dir(account)
+        if not get_mobile_oauth_file(acc_id, prof_dir).exists():
+            return None
+    except Exception:
+        return None
+
+    device_profile = get_or_create_mobile_device_profile(account)
+    session = create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
+    try:
+        token, me_data = _fetch_dapi_me_with_refresh(
+            driver=None,
+            account=account,
+            device_profile=device_profile,
+            country="cn",
+            stop_event=stop_event,
+            session=session,
+        )
+        if not token or not me_data:
+            return None
+        return _parse_dapi_me_summary(me_data, oauth_ready=True)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _post_type_103(
+    access_token: str,
+    device_profile: Dict[str, str],
+    country: str,
+    session=None,
+) -> Tuple[int, int, str]:
+    """Send single SAAndroid type=103 daily streak heartbeat for the authoritative account country."""
+    own_session = session is None
+    headers = _build_mobile_headers(access_token, device_profile, country=country)
+    sess = session or create_http_session(impersonate="chrome", headers=headers)
     utc_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     try:
-        r = requests.post(
+        r = sess.post(
             DAPI_ACTIVITIES,
             headers=headers,
             json={
@@ -299,280 +651,416 @@ def _post_type_103(access_token: str, country: str, app_mode: str = "startapp") 
         )
         act_p = 0
         try:
-            act_p = int(((r.json().get("response") or {}).get("activity") or {}).get("p", 0) or 0)
+            act_p = _safe_int(((r.json().get("response") or {}).get("activity") or {}).get("p", 0), 0)
         except Exception:
             pass
-        label = "BingAndroid" if app_mode == "bingapp" else "SAAndroid"
-        logger.info(f"DAPI 移动连续心跳响应 ({label}/{country}) [{r.status_code}] p={act_p}: {r.text[:200]}", "mobile")
+        logger.info(f"DAPI 移动连续心跳响应 (SAAndroid/{country}) [{r.status_code}] p={act_p}: {r.text[:200]}", "mobile")
         return r.status_code, act_p, r.text[:220]
     except Exception as e:
-        logger.warn(f"DAPI 移动连续心跳异常 ({app_mode}/{country}): {e}", "mobile")
+        logger.warn(f"DAPI 移动连续心跳异常 (SAAndroid/{country}): {e}", "mobile")
         return 0, 0, ""
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
-def _run_read_to_earn_http(resp_obj: Dict[str, Any], headers: Dict[str, str], country: str, stop_event=None) -> bool:
-    """Execute Read-to-Earn promotions via lightweight pure HTTP requests."""
+def _resolve_read_delays(
+    read_delay_min: Optional[float] = None,
+    read_delay_max: Optional[float] = None,
+) -> Tuple[float, float]:
+    d_min = read_delay_min
+    d_max = read_delay_max
+    if d_min is None or d_max is None:
+        try:
+            cfg = load_config()
+            b_cfg = cfg.get("browser") or {}
+            if d_min is None:
+                d_min = float(b_cfg.get("mobile_read_delay_min", 18.0))
+            if d_max is None:
+                d_max = float(b_cfg.get("mobile_read_delay_max", 42.0))
+        except Exception:
+            d_min = 18.0 if d_min is None else d_min
+            d_max = 42.0 if d_max is None else d_max
+    d_min = max(0.0, float(d_min))
+    d_max = max(d_min, float(d_max))
+    return d_min, d_max
+
+
+def _run_read_to_earn_http(
+    resp_obj: Dict[str, Any],
+    headers: Dict[str, str],
+    country: str,
+    stop_event=None,
+    session=None,
+    read_delay_min: Optional[float] = None,
+    read_delay_max: Optional[float] = None,
+) -> Tuple[bool, int]:
+    """
+    Execute Read-to-Earn promotions via pure HTTP with human-like randomized delays
+    (default 18-42s), stop_event cancellation, and immediate stop on p == 0 or completion.
+    Returns (checked_ok, articles_posted).
+    """
     checked = True
+    articles_posted = 0
+    d_min, d_max = _resolve_read_delays(read_delay_min, read_delay_max)
+    own_session = session is None
+    sess = session or create_http_session(impersonate="chrome", headers=headers)
     try:
         promos = resp_obj.get("promotions") or []
         for p in promos:
+            if not isinstance(p, dict):
+                continue
             attrs = p.get("attributes") or {}
-            offer_id = attrs.get("offerid", "")
-            if "readarticle" in offer_id.lower() and str(attrs.get("complete", "")).lower() != "true":
-                logger.info(f"检测到移动阅读赚积分任务 ({offer_id})，尝试自动完成...", "mobile")
-                for _ in range(10):
-                    if stop_event and stop_event.is_set():
+            offer_id = str(attrs.get("offerid") or "")
+            if "readarticle" not in offer_id.lower():
+                continue
+
+            cur_pts = _safe_int(attrs.get("progress"), 0)
+            max_pts = _safe_int(attrs.get("max"), 0)
+            already_complete = str(attrs.get("complete", "")).lower() == "true" or (
+                max_pts > 0 and cur_pts >= max_pts
+            )
+            if already_complete:
+                logger.info(f"移动阅读赚积分任务 ({offer_id}) 已完成 ({cur_pts}/{max_pts})，跳过。", "mobile")
+                continue
+
+            remaining_articles = 10
+            if max_pts > 0 and cur_pts < max_pts:
+                # Typically 3 points per article; cap at 10
+                remaining_articles = min(10, max(1, (max_pts - cur_pts + 2) // 3))
+
+            logger.info(
+                f"检测到移动阅读赚积分任务 ({offer_id}, 当前 {cur_pts}/{max_pts})，将以人类节奏 ({d_min:.0f}-{d_max:.0f}s/篇) 执行...",
+                "mobile",
+            )
+            for idx in range(remaining_articles):
+                if stop_event and stop_event.is_set():
+                    break
+                if idx > 0:
+                    delay = random.uniform(d_min, d_max)
+                    if not _interruptible_sleep(delay, stop_event):
                         break
-                    r_art = requests.post(
-                        DAPI_ACTIVITIES,
-                        headers=headers,
-                        json={
-                            "amount": 1,
-                            "country": country,
-                            "id": str(uuid.uuid4()),
-                            "type": 101,
-                            "attributes": {"offerid": offer_id},
-                        },
-                        timeout=15,
-                    )
-                    if r_art.status_code not in (200, 201):
+
+                r_art = sess.post(
+                    DAPI_ACTIVITIES,
+                    headers=headers,
+                    json={
+                        "amount": 1,
+                        "country": country,
+                        "id": str(uuid.uuid4()),
+                        "type": 101,
+                        "attributes": {"offerid": offer_id},
+                    },
+                    timeout=15,
+                )
+                if r_art.status_code not in (200, 201):
+                    logger.warn(f"阅读任务 ({offer_id}) 返回状态 {r_art.status_code}，停止循环。", "mobile")
+                    break
+
+                articles_posted += 1
+                try:
+                    act_p = _safe_int(((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0), 0)
+                    if act_p <= 0:
+                        logger.info(
+                            f"阅读任务 ({offer_id}) 返回 p=0（今日已达上限或受区域限制），立即停止。",
+                            "mobile",
+                        )
                         break
-                    try:
-                        act_p = ((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0)
-                        if not act_p:
-                            logger.info(f"阅读任务 ({offer_id}) 当前返回 p=0（可能受区域/今日已达上限限制），停止循环。", "mobile")
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.8)
-    except Exception:
+                    cur_pts += act_p
+                    if max_pts > 0 and cur_pts >= max_pts:
+                        logger.success(f"移动阅读赚积分任务已完成 ({cur_pts}/{max_pts})！", "mobile")
+                        break
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warn(f"移动阅读任务异常: {e}", "mobile")
         checked = False
-    return checked
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+    return checked, articles_posted
 
 
 def run_mobile_checkin(
-    driver,
-    inspector: RewardsInspector,
-    account: Dict[str, Any],
+    driver=None,
+    inspector=None,
+    account: Optional[Dict[str, Any]] = None,
     stop_event=None,
     pre_tile: Optional[Dict[str, Any]] = None,
     skip_read_to_earn: bool = False,
+    read_delay_min: Optional[float] = None,
+    read_delay_max: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Check dashboard status for 移动应用 (签到: 0/1 -> 1/1).
-    If incomplete, execute mobile check-in via Microsoft Rewards DAPI and verify on /dashboard.
+    Execute mobile app daily check-in and Read-to-Earn purely via DAPI.
+    Works 100% browser-free (driver=None, inspector=None) whenever OAuth token is cached/refreshable.
+    Never probes spoofed countries or switches app identities mid-run.
     """
-    logger.info("正在检查【移动应用每日签到】状态...", "mobile")
-    if pre_tile is not None:
-        mob_tile = pre_tile if pre_tile.get("target") else None
-    else:
-        dash = inspector._parse_dashboard()
-        mob_tile = (dash.get("activities") or {}).get("mobileApp")
+    if account is None and isinstance(inspector, dict):
+        account = inspector
+        inspector = None
+    account = account or {}
 
-    shop_country = _detect_dashboard_shop_country(driver)
+    if stop_event and stop_event.is_set():
+        return {
+            "available": bool(pre_tile and pre_tile.get("target")),
+            "completed": False,
+            "stopped": True,
+            "read_to_earn_checked": False,
+        }
 
-    if mob_tile and mob_tile["current"] >= mob_tile["target"]:
-        if skip_read_to_earn:
+    logger.info("正在检查【移动应用每日签到】状态 (DAPI 轻量化模式)...", "mobile")
+    device_profile = get_or_create_mobile_device_profile(account)
+    session = create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
+
+    try:
+        token, me_data = _fetch_dapi_me_with_refresh(
+            driver=driver,
+            account=account,
+            device_profile=device_profile,
+            country="cn",
+            stop_event=stop_event,
+            session=session,
+        )
+        if stop_event and stop_event.is_set():
+            return {
+                "available": bool(pre_tile and pre_tile.get("target")),
+                "completed": False,
+                "stopped": True,
+                "read_to_earn_checked": False,
+            }
+        if not token:
+            logger.warn("未获取到移动应用 OAuth Token（需浏览器首次授权初始化），本次跳过移动签到。", "mobile")
+            return {
+                "available": bool(pre_tile and pre_tile.get("target")),
+                "completed": False,
+                "read_to_earn_checked": False,
+                "needs_oauth_bootstrap": True,
+                "error": "no_oauth_token",
+            }
+
+        if not me_data:
+            logger.warn("DAPI /me 暂不可用，本次跳过移动应用签到。", "mobile")
+            return {
+                "available": bool(pre_tile and pre_tile.get("target")),
+                "completed": False,
+                "read_to_earn_checked": False,
+                "error": "dapi_me_failed",
+            }
+
+        summary_before = _parse_dapi_me_summary(me_data, oauth_ready=True)
+        resp_obj = summary_before["raw"]
+        country = summary_before["country"]
+        headers = _build_mobile_headers(token, device_profile, country=country)
+
+        # Already completed check (from /dapi/me or pre_tile)
+        pre_done = bool(pre_tile and pre_tile.get("target") and pre_tile.get("current", 0) >= pre_tile.get("target", 1))
+        already_done = bool(summary_before["checkin_completed"] or pre_done)
+
+        if already_done:
+            read_checked = True
+            read_posted = 0
+            if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
+                read_checked, read_posted = _run_read_to_earn_http(
+                    resp_obj,
+                    headers,
+                    country,
+                    stop_event=stop_event,
+                    session=session,
+                    read_delay_min=read_delay_min,
+                    read_delay_max=read_delay_max,
+                )
+
+            final_summary = summary_before
+            if read_posted > 0 and not (stop_event and stop_event.is_set()):
+                _, after_me = _fetch_dapi_me(token, device_profile, country=country, session=session)
+                if after_me:
+                    final_summary = _parse_dapi_me_summary(after_me, oauth_ready=True)
+
             logger.success(
-                f"今日移动应用签到与阅读任务已完成 ({mob_tile['current']}/{mob_tile['target']})，跳过。",
+                f"今日移动应用签到已完成 ({final_summary['checkin_current'] or 1}/{final_summary['checkin_target']})，已跳过重复签到。",
                 "mobile",
             )
             return {
                 "available": True,
                 "completed": True,
                 "skipped": True,
-                "read_to_earn_checked": False,
-                "current": mob_tile["current"],
-                "target": mob_tile["target"],
+                "current": max(1, final_summary["checkin_current"]),
+                "target": final_summary["checkin_target"],
+                "streak_days": final_summary["checkin_streak"],
+                "read_to_earn_checked": read_checked,
+                "read_to_earn_current": final_summary["read_to_earn_current"],
+                "read_to_earn_max": final_summary["read_to_earn_max"],
+                "country": country,
             }
-        # Only run lightweight HTTP Read-to-Earn check without re-posting check-in or reloading /dashboard
-        read_checked = False
-        token = ensure_access_token(driver, account)
-        if token:
-            me_data = _fetch_dapi_me(token)
-            resp_obj = me_data.get("response") or me_data
-            profile = resp_obj.get("profile") or {}
-            country = (profile.get("attributes") or {}).get("country") or resp_obj.get("country") or "cn"
-            read_checked = _run_read_to_earn_http(resp_obj, _build_mobile_headers(token, country), country, stop_event)
-        logger.success(
-            f"今日移动应用签到已完成 ({mob_tile['current']}/{mob_tile['target']})，已跳过重复签到。",
+
+        checkin_offerid = summary_before["checkin_offer_id"]
+        if not checkin_offerid:
+            logger.warn(
+                f"DAPI 账户区域 [{country}] 当前未下发移动应用签到活动 (offerId 缺失，可能是跨区迁移过渡期)；为避免风控已安全跳过，不执行多区探测。",
+                "mobile",
+            )
+            read_checked = True
+            if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
+                read_checked, _ = _run_read_to_earn_http(
+                    resp_obj,
+                    headers,
+                    country,
+                    stop_event=stop_event,
+                    session=session,
+                    read_delay_min=read_delay_min,
+                    read_delay_max=read_delay_max,
+                )
+            return {
+                "available": False,
+                "completed": False,
+                "current": 0,
+                "target": 1,
+                "api_ok": False,
+                "sapphire_done": False,
+                "read_to_earn_checked": read_checked,
+                "read_to_earn_current": summary_before["read_to_earn_current"],
+                "read_to_earn_max": summary_before["read_to_earn_max"],
+                "geo_blocked": True,
+                "country": country,
+            }
+
+        # Compute local timezone offset for Gamification_Sapphire_DailyCheckIn
+        local_offset = datetime.now().astimezone().utcoffset()
+        offset_sec = int(local_offset.total_seconds()) if local_offset else 0
+        sign = "-" if offset_sec < 0 else ""
+        abs_sec = abs(offset_sec)
+        oh, rem = divmod(abs_sec, 3600)
+        om, os_ = divmod(rem, 60)
+        tz_offset_str = f"{sign}{oh:02d}:{om:02d}:{os_:02d}"
+        today_ymd = datetime.now().strftime("%Y%m%d")
+
+        logger.info(
+            f"DAPI 账户区域: {country} (lang={language_for_country(country)})，正在提交移动应用每日签到 ({checkin_offerid})...",
             "mobile",
         )
-        return {
-            "available": True,
-            "completed": True,
-            "skipped": True,
-            "read_to_earn_checked": read_checked,
-            "current": mob_tile["current"],
-            "target": mob_tile["target"],
+
+        payload_101 = {
+            "id": str(uuid.uuid4()),
+            "type": 101,
+            "amount": 1,
+            "country": country,
+            "attributes": {
+                "offerid": checkin_offerid,
+                "date": today_ymd,
+                "signIn": False,
+                "timezoneOffset": tz_offset_str,
+            },
         }
 
-    if not mob_tile:
-        logger.info("当前账号仪表盘未展示【移动应用】打卡卡片，尝试查询 DAPI 状态...", "mobile")
+        checkin_ok = False
+        heartbeat_p = 0
+        try:
+            r = session.post(DAPI_ACTIVITIES, headers=headers, json=payload_101, timeout=20)
+            logger.info(f"DAPI 签到响应 [{r.status_code}]: {r.text[:240]}", "mobile")
+            if r.status_code == 401:
+                new_token = ensure_access_token(
+                    driver,
+                    account,
+                    force_refresh=True,
+                    device_profile=device_profile,
+                    stop_event=stop_event,
+                    session=session,
+                )
+                if new_token:
+                    token = new_token
+                    headers = _build_mobile_headers(token, device_profile, country=country)
+                    r = session.post(DAPI_ACTIVITIES, headers=headers, json=payload_101, timeout=20)
+                    logger.info(f"重试 DAPI 签到响应 [{r.status_code}]: {r.text[:240]}", "mobile")
 
-    token = ensure_access_token(driver, account)
-    if not token:
-        logger.warn("未获取到移动应用 OAuth Token，本次无法执行移动应用自动签到。", "mobile")
-        return {"available": bool(mob_tile), "completed": False, "read_to_earn_checked": False, "error": "no_oauth_token"}
+            if r.status_code in (200, 201):
+                checkin_ok = True
+                if not (stop_event and stop_event.is_set()):
+                    _, heartbeat_p, _ = _post_type_103(token, device_profile, country=country, session=session)
+        except Exception as e:
+            logger.warn(f"DAPI 签到请求异常: {e}", "mobile")
 
-    me_data = _fetch_dapi_me(token)
-    resp_obj = me_data.get("response") or me_data
-    profile = resp_obj.get("profile") or {}
-    country = (
-        (profile.get("attributes") or {}).get("country")
-        or resp_obj.get("country")
-        or "cn"
-    )
-    # Detect local timezone offset as (+/-)HH:MM:SS for Gamification_Sapphire_DailyCheckIn
-    local_offset = datetime.now().astimezone().utcoffset()
-    offset_sec = int(local_offset.total_seconds()) if local_offset else 0
-    sign = "-" if offset_sec < 0 else ""
-    abs_sec = abs(offset_sec)
-    oh, rem = divmod(abs_sec, 3600)
-    om, os_ = divmod(rem, 60)
-    tz_offset_str = f"{sign}{oh:02d}:{om:02d}:{os_:02d}"
-    today_ymd = datetime.now().strftime("%Y%m%d")
-
-    # Find dynamic check-in offerid from /dapi/me promotions (default Gamification_Sapphire_DailyCheckIn)
-    checkin_offerid = "Gamification_Sapphire_DailyCheckIn"
-    promos = resp_obj.get("promotions") or []
-    for p in promos:
-        attrs = p.get("attributes") or {}
-        if attrs.get("type") == "checkin" and attrs.get("offerid"):
-            checkin_offerid = attrs["offerid"]
-            break
-
-    logger.info(f"DAPI 账户区域: {country}，正在提交移动应用每日签到 ({checkin_offerid})...", "mobile")
-
-    payload_101 = {
-        "id": str(uuid.uuid4()),
-        "type": 101,
-        "amount": 1,
-        "country": country,
-        "attributes": {
-            "offerid": checkin_offerid,
-            "date": today_ymd,
-            "signIn": False,
-            "timezoneOffset": tz_offset_str,
-        },
-    }
-    headers = _build_mobile_headers(token, country)
-
-    checkin_ok = False
-    try:
-        r = requests.post(DAPI_ACTIVITIES, headers=headers, json=payload_101, timeout=20)
-        logger.info(f"DAPI 签到响应 [{r.status_code}]: {r.text[:240]}", "mobile")
-        if r.status_code == 401:
-            acc_id = account.get("id", "default")
-            token_path = get_mobile_oauth_file(acc_id, resolve_profile_dir(account))
-            token_path.unlink(missing_ok=True)
-            token = ensure_access_token(driver, account)
-            if token:
-                headers = _build_mobile_headers(token, country)
-                r = requests.post(DAPI_ACTIVITIES, headers=headers, json=payload_101, timeout=20)
-                logger.info(f"重试 DAPI 签到响应 [{r.status_code}]: {r.text[:240]}", "mobile")
-
-        if r.status_code in (200, 201):
-            checkin_ok = True
-            _post_type_103(token, country, app_mode="startapp")
-    except Exception as e:
-        logger.warn(f"DAPI 签到请求异常: {e}", "mobile")
-
-    # Also check if Read-to-Earn promotions exist in /dapi/me (up to 10 articles / 30 pts)
-    read_checked = True
-    if not skip_read_to_earn:
-        read_checked = _run_read_to_earn_http(resp_obj, headers, country, stop_event)
-
-    # Check DAPI Gamification_Sapphire_DailyCheckIn_Promotion status using local date
-    sapphire_done_today = False
-    try:
-        after_me = _fetch_dapi_me(token, country=country)
-        after_resp = after_me.get("response") or after_me
-        for p in (after_resp.get("promotions") or []):
-            if "DailyCheckIn" in p.get("name", ""):
-                lu = str((p.get("attributes") or {}).get("last_updated", ""))
-                if _is_same_local_date(lu):
-                    sapphire_done_today = True
-                    logger.info(
-                        f"DAPI 移动签到记录已更新 (progress={(p.get('attributes') or {}).get('progress')}, last_updated={lu[:19]})",
-                        "mobile",
-                    )
-    except Exception:
-        pass
-
-    # Verify on /dashboard or /earn streak tiles
-    time.sleep(2.5)
-    verify_tile = inspector.get_mobile_app_tile()
-    if not shop_country:
-        shop_country = _detect_dashboard_shop_country(driver)
-
-    # If still incomplete (e.g. US/cross-region account on proxy-less server), retry type=103
-    # with the server's actual exit IP / dashboard shop region under startapp protocol.
-    winning_country = ""
-    if verify_tile and verify_tile["current"] < verify_tile["target"]:
-        ip_country = _detect_exit_ip_country()
-        fallback_countries = []
-        for c in (ip_country, shop_country, "cn", "tw"):
-            c_low = (c or "").strip().lower()
-            if len(c_low) == 2 and c_low.isalpha() and c_low != country.lower() and c_low not in fallback_countries:
-                fallback_countries.append(c_low)
-
-        if fallback_countries:
-            logger.info(
-                f"账户区域 [{country}] 尚未点亮 1/1，尝试按当前出口/商店地区候选项 {fallback_countries} 提交连续打卡...",
-                "mobile",
+        # Execute Read-to-Earn with human-like randomized delays
+        read_checked = True
+        if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
+            read_checked, _ = _run_read_to_earn_http(
+                resp_obj,
+                headers,
+                country,
+                stop_event=stop_event,
+                session=session,
+                read_delay_min=read_delay_min,
+                read_delay_max=read_delay_max,
             )
-        for alt_c in fallback_countries:
-            if stop_event and stop_event.is_set():
-                break
-            _, act_p, _ = _post_type_103(token, alt_c, app_mode="startapp")
-            if act_p > 0:
-                winning_country = alt_c
-                logger.success(f"通过匹配地区 [{alt_c}] 成功触发移动端连续打卡 (+{act_p} 分)！", "mobile")
-                break
 
-        if fallback_countries:
-            time.sleep(2.0)
-            verify_tile = inspector.get_mobile_app_tile()
+        # Verify daily check-in and Read-to-Earn purely via /dapi/me (zero browser reloads!)
+        summary_after = summary_before
+        if not (stop_event and stop_event.is_set()):
+            if _interruptible_sleep(1.2, stop_event):
+                _, after_me = _fetch_dapi_me(token, device_profile, country=country, session=session)
+                if after_me:
+                    summary_after = _parse_dapi_me_summary(after_me, oauth_ready=True)
 
-        # Secondary BingAndroid fallback only if still incomplete
-        if verify_tile and verify_tile["current"] < verify_tile["target"]:
-            _post_type_103(token, ip_country or shop_country or country, app_mode="bingapp")
-            time.sleep(2.0)
-            verify_tile = inspector.get_mobile_app_tile()
+        if stop_event and stop_event.is_set():
+            return {
+                "available": True,
+                "completed": bool(summary_after["checkin_completed"] or heartbeat_p > 0),
+                "stopped": True,
+                "current": 1 if (summary_after["checkin_completed"] or heartbeat_p > 0) else 0,
+                "target": 1,
+                "streak_days": summary_after["checkin_streak"],
+                "api_ok": checkin_ok,
+                "sapphire_done": bool(summary_after["checkin_completed"] or heartbeat_p > 0),
+                "read_to_earn_checked": False,
+                "read_to_earn_current": summary_after["read_to_earn_current"],
+                "read_to_earn_max": summary_after["read_to_earn_max"],
+                "geo_blocked": False,
+                "country": country,
+            }
 
-        if winning_country and not skip_read_to_earn:
-            _run_read_to_earn_http(resp_obj, _build_mobile_headers(token, winning_country), winning_country, stop_event)
+        sapphire_done_today = bool(
+            summary_after["checkin_completed"]
+            or summary_after["checkin_streak"] > summary_before["checkin_streak"]
+            or heartbeat_p > 0
+        )
 
-    if verify_tile:
-        is_done = verify_tile["current"] >= verify_tile["target"]
-        geo_blocked = bool(not is_done and (sapphire_done_today or checkin_ok))
-        if is_done:
+        if sapphire_done_today:
             logger.success(
-                f"移动应用每日签到核验成功: {verify_tile['current']}/{verify_tile['target']}！",
+                f"移动应用每日签到 DAPI 核验成功 (区域={country}, 连续={summary_after['checkin_streak']} 天, "
+                f"阅读={summary_after['read_to_earn_current']}/{summary_after['read_to_earn_max']})！",
                 "mobile",
             )
+            geo_blocked = False
         else:
+            geo_blocked = True
             logger.warn(
-                f"移动应用打卡后仍显示 {verify_tile['current']}/{verify_tile['target']}（已尝试账户区 [{country}] 及出口/商店候选区，可能需真机 Bing App 激活）。",
+                f"DAPI 签到请求已提交但今日记录未更新（账户区域 [{country}] 可能与当前网络区域尚未同步）；"
+                "为防风控不进行跨区探测，已安全跳过。",
                 "mobile",
             )
+
         return {
             "available": True,
-            "completed": is_done,
-            "current": verify_tile["current"],
-            "target": verify_tile["target"],
+            "completed": sapphire_done_today,
+            "current": 1 if sapphire_done_today else 0,
+            "target": 1,
+            "streak_days": summary_after["checkin_streak"],
             "api_ok": checkin_ok,
             "sapphire_done": sapphire_done_today,
             "read_to_earn_checked": read_checked,
+            "read_to_earn_current": summary_after["read_to_earn_current"],
+            "read_to_earn_max": summary_after["read_to_earn_max"],
             "geo_blocked": geo_blocked,
+            "country": country,
         }
-
-    return {
-        "available": False,
-        "completed": checkin_ok,
-        "api_ok": checkin_ok,
-        "sapphire_done": sapphire_done_today,
-        "read_to_earn_checked": read_checked,
-        "geo_blocked": False,
-    }
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass

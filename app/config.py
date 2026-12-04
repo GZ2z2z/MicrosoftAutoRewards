@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
+import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 
 def get_bundle_dir() -> Path:
@@ -37,16 +40,22 @@ LOGS_DIR = APP_DIR / "logs"
 CONFIG_FILE = DATA_DIR / "app_config.json"
 
 _CONFIG_LOCK = threading.RLock()
+_ACCOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "accounts": [],
     "active_account_id": "",
+    "legacy_migrated": False,
     "schedule": {
         "enabled": True,
         "time": "08:30",
         "retry_interval_min": 60,
         "run_on_startup": True,
+        "auto_run_on_launch": False,
         "win_task_installed": False,
+        "random_jitter_min": 30,
+        "account_gap_min": 8,
+        "account_gap_max": 20,
     },
     "tasks": {
         "daily_set": True,
@@ -58,11 +67,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "browser": {
         "engine": "edge",
-        "headless_for_tasks": True,
-        "edge_browse_mode": "headless",
-        "min_search_delay": 8.0,
-        "max_search_delay": 13.0,
+        "headless_for_tasks": False,
+        "edge_browse_mode": "background_window",
+        "min_search_delay": 20.0,
+        "max_search_delay": 45.0,
         "edge_browse_max_extra_min": 15,
+        "api_first_inspect": True,
+        "mobile_read_delay_min": 18.0,
+        "mobile_read_delay_max": 42.0,
     },
     "ui": {
         "theme": "light",
@@ -71,10 +83,55 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def validate_account_id(account_id: str) -> str:
+    """Strictly validate account_id against path traversal or illegal characters."""
+    if not isinstance(account_id, str) or not _ACCOUNT_ID_PATTERN.fullmatch(account_id):
+        raise ValueError(f"Invalid account_id: {account_id!r}")
+    return account_id
+
+
 def sanitize_account_id(email_or_name: str) -> str:
     raw = (email_or_name or "account").strip().lower()
     cleaned = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
     return cleaned or "account"
+
+
+def atomic_write_json(path: Union[str, Path], data: Any) -> None:
+    """Atomically serialize JSON to disk via temp file + flush + fsync + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(data, tmp, ensure_ascii=False, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+
+        last_err: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, str(target))
+                tmp_path = None
+                return
+            except PermissionError as e:
+                last_err = e
+                time.sleep(0.025 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -122,27 +179,33 @@ def _ensure_dirs():
 def _bootstrap_accounts(cfg: Dict[str, Any]) -> Dict[str, Any]:
     accounts: List[Dict[str, Any]] = cfg.get("accounts") or []
     existing_ids = {a.get("id") for a in accounts}
-    existing_dirs = {str(Path(a.get("profile_dir", "")).resolve()) for a in accounts if a.get("profile_dir")}
+    existing_dirs = {
+        str(Path(a.get("profile_dir", "")).resolve())
+        for a in accounts
+        if a.get("profile_dir")
+    }
 
-    legacy_edge = APP_DIR / "edge_profile"
-    if legacy_edge.exists() and any(legacy_edge.iterdir()):
-        resolved = str(legacy_edge.resolve())
-        if resolved not in existing_dirs:
-            legacy_email = _discover_legacy_email(legacy_edge)
-            acc_id = "legacy_main"
-            while acc_id in existing_ids:
-                acc_id += "_1"
-            accounts.append(
-                {
-                    "id": acc_id,
-                    "name": "主账号" if legacy_email else "默认 Edge 账号",
-                    "email": legacy_email or "未识别邮箱",
-                    "profile_dir": "edge_profile",
-                    "enabled": True,
-                }
-            )
-            existing_ids.add(acc_id)
-            existing_dirs.add(resolved)
+    if not cfg.get("legacy_migrated"):
+        legacy_edge = APP_DIR / "edge_profile"
+        if legacy_edge.exists() and any(legacy_edge.iterdir()):
+            resolved = str(legacy_edge.resolve())
+            if resolved not in existing_dirs:
+                legacy_email = _discover_legacy_email(legacy_edge)
+                acc_id = "legacy_main"
+                while acc_id in existing_ids:
+                    acc_id += "_1"
+                accounts.append(
+                    {
+                        "id": acc_id,
+                        "name": "主账号" if legacy_email else "默认 Edge 账号",
+                        "email": legacy_email or "未识别邮箱",
+                        "profile_dir": "edge_profile",
+                        "enabled": True,
+                    }
+                )
+                existing_ids.add(acc_id)
+                existing_dirs.add(resolved)
+        cfg["legacy_migrated"] = True
 
     if not accounts:
         default_profile = PROFILES_DIR / "default"
@@ -167,13 +230,36 @@ def load_config() -> Dict[str, Any]:
     with _CONFIG_LOCK:
         _ensure_dirs()
         loaded: Dict[str, Any] = {}
-        if CONFIG_FILE.exists():
-            try:
-                loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                loaded = {}
-        cfg = _deep_merge(DEFAULT_CONFIG, loaded)
         had_file = CONFIG_FILE.exists()
+        parse_failed = False
+
+        if had_file:
+            for attempt in range(3):
+                try:
+                    raw_text = CONFIG_FILE.read_text(encoding="utf-8")
+                    parsed = json.loads(raw_text)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Config root is not a JSON object")
+                    loaded = parsed
+                    parse_failed = False
+                    break
+                except Exception:
+                    parse_failed = True
+                    if attempt < 2:
+                        time.sleep(0.05)
+
+            if parse_failed:
+                # Never overwrite a corrupt or transiently unreadable app_config.json on disk.
+                try:
+                    backup_path = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.corrupt.bak")
+                    if not backup_path.exists():
+                        shutil.copy2(CONFIG_FILE, backup_path)
+                except Exception:
+                    pass
+                cfg = _deep_merge(DEFAULT_CONFIG, {})
+                return _bootstrap_accounts(cfg)
+
+        cfg = _deep_merge(DEFAULT_CONFIG, loaded)
         before_str = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
         cfg = _bootstrap_accounts(cfg)
         after_str = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
@@ -186,28 +272,50 @@ def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     with _CONFIG_LOCK:
         _ensure_dirs()
         merged = _deep_merge(DEFAULT_CONFIG, cfg)
-        CONFIG_FILE.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(CONFIG_FILE, merged)
         return merged
 
 
-def update_config(partial: Dict[str, Any]) -> Dict[str, Any]:
+def mutate_config(fn: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    """Thread-safe atomic read-modify-write helper protected by _CONFIG_LOCK."""
     with _CONFIG_LOCK:
-        current = load_config()
-        updated = _deep_merge(current, partial)
-        return save_config(updated)
+        cfg = load_config()
+        res = fn(cfg)
+        if isinstance(res, dict) and res is not cfg:
+            cfg = res
+        return save_config(cfg)
 
 
-def get_account_by_id(cfg: Dict[str, Any], account_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    target = account_id or cfg.get("active_account_id")
-    for acc in cfg.get("accounts") or []:
-        if acc.get("id") == target:
-            return acc
+def update_config(partial: Dict[str, Any]) -> Dict[str, Any]:
+    return mutate_config(lambda current: _deep_merge(current, partial))
+
+
+def get_account_by_id(
+    cfg: Dict[str, Any],
+    account_id: Optional[str] = None,
+    fallback_first: bool = False,
+) -> Optional[Dict[str, Any]]:
     accounts = cfg.get("accounts") or []
-    return accounts[0] if accounts else None
+    if account_id is None:
+        target = cfg.get("active_account_id")
+        for acc in accounts:
+            if acc.get("id") == target:
+                return acc
+        return accounts[0] if accounts else None
+
+    for acc in accounts:
+        if acc.get("id") == account_id:
+            return acc
+    if fallback_first and accounts:
+        return accounts[0]
+    return None
 
 
 def resolve_profile_dir(account: Dict[str, Any]) -> Path:
-    raw = account.get("profile_dir") or f"profiles/{account.get('id', 'default')}"
+    acc_id = account.get("id")
+    if acc_id is not None and acc_id != "":
+        validate_account_id(str(acc_id))
+    raw = account.get("profile_dir") or f"profiles/{acc_id or 'default'}"
     p = Path(raw)
     if not p.is_absolute():
         p = APP_DIR / p
@@ -215,19 +323,56 @@ def resolve_profile_dir(account: Dict[str, Any]) -> Path:
     return p.resolve()
 
 
+def _resolve_profile_dir_arg(acc_or_dir: Union[Dict[str, Any], Path, str]) -> Path:
+    if isinstance(acc_or_dir, Path):
+        acc_or_dir.mkdir(parents=True, exist_ok=True)
+        return acc_or_dir.resolve()
+    if isinstance(acc_or_dir, dict):
+        return resolve_profile_dir(acc_or_dir)
+    if isinstance(acc_or_dir, str):
+        acc_id = validate_account_id(acc_or_dir)
+        p = PROFILES_DIR / acc_id
+        p.mkdir(parents=True, exist_ok=True)
+        return p.resolve()
+    raise TypeError(f"Unsupported account/profile argument: {type(acc_or_dir).__name__}")
+
+
 def get_status_file(account_id: str) -> Path:
+    acc_id = validate_account_id(account_id)
     _ensure_dirs()
-    return DATA_DIR / f"status_{account_id}.json"
+    return DATA_DIR / f"status_{acc_id}.json"
 
 
 def get_snapshot_file(account_id: str) -> Path:
+    acc_id = validate_account_id(account_id)
     _ensure_dirs()
-    return DATA_DIR / f"snapshot_{account_id}.json"
+    return DATA_DIR / f"snapshot_{acc_id}.json"
+
+
+def get_used_keywords_file(account_id: str) -> Path:
+    acc_id = validate_account_id(account_id)
+    _ensure_dirs()
+    return DATA_DIR / f"used_keywords_{acc_id}.json"
 
 
 def get_mobile_oauth_file(account_id: str, profile_dir: Optional[Path] = None) -> Path:
+    acc_id = validate_account_id(account_id)
     if profile_dir is not None:
         profile_dir.mkdir(parents=True, exist_ok=True)
         return profile_dir / "mobile_oauth.json"
     _ensure_dirs()
-    return PROFILES_DIR / account_id / "mobile_oauth.json"
+    p = PROFILES_DIR / acc_id
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "mobile_oauth.json"
+
+
+def get_web_cookies_file(acc: Union[Dict[str, Any], Path, str]) -> Path:
+    return _resolve_profile_dir_arg(acc) / "web_cookies.bin"
+
+
+def get_mobile_device_file(acc: Union[Dict[str, Any], Path, str]) -> Path:
+    return _resolve_profile_dir_arg(acc) / "mobile_device.json"
+
+
+def get_login_sentinel_file(acc: Union[Dict[str, Any], Path, str]) -> Path:
+    return _resolve_profile_dir_arg(acc) / ".login_session.json"
