@@ -66,25 +66,38 @@ class RewardsInspector:
         else:
             time.sleep(1.0)
 
-        # Ensure "活动" section is expanded if it has a collapse toggle
+        # Ensure BOTH "每日活动 (Daily Set)" and "活动 (Activities)" sections are expanded if collapsed
         try:
             toggled = self.driver.execute_script(
                 r"""
+                let clicked = 0;
                 const h2s = Array.from(document.querySelectorAll('h2'));
-                const actH2 = h2s.find(h => {
-                    const t = (h.innerText || '').trim();
-                    return t.startsWith('活动') || t.toLowerCase().startsWith('activities');
-                });
-                if (actH2) {
-                    const headerBar = actH2.closest('div');
-                    const toggleBtn = headerBar ? headerBar.querySelector('button[aria-expanded="false"]') : null;
-                    if (toggleBtn) { toggleBtn.click(); return true; }
+                for (const h of h2s) {
+                    const t = (h.innerText || h.textContent || '').trim();
+                    const low = t.toLowerCase();
+                    if (t.startsWith('每日活动') || low.startsWith('daily set') ||
+                        t.startsWith('活动') || low.startsWith('activities')) {
+                        const selfBtn = h.closest('button[aria-expanded="false"]');
+                        const p1Btn = h.parentElement ? h.parentElement.querySelector('button[aria-expanded="false"]') : null;
+                        const p2Btn = h.closest('div') && h.closest('div').parentElement
+                            ? h.closest('div').parentElement.querySelector('button[aria-expanded="false"]')
+                            : null;
+                        const target = selfBtn || p1Btn || p2Btn;
+                        if (target) {
+                            target.click();
+                            clicked++;
+                        }
+                    }
                 }
-                return false;
+                for (const b of document.querySelectorAll('button[aria-label="每日活动"][aria-expanded="false"], button[aria-label="活动"][aria-expanded="false"], button[aria-label="Daily Set"][aria-expanded="false"], button[aria-label="Activities"][aria-expanded="false"]')) {
+                    b.click();
+                    clicked++;
+                }
+                return clicked > 0;
                 """
             )
             if toggled:
-                time.sleep(0.6)
+                time.sleep(1.1)
         except Exception:
             pass
 
@@ -209,39 +222,17 @@ class RewardsInspector:
 
             // 6. Daily Set section cards strictly scoped under H2 "每日活动"
             const h2s = Array.from(document.querySelectorAll('h2'));
-            const dailyH2 = h2s.find(h => (h.innerText || '').trim() === '每日活动' || (h.innerText || '').trim().toLowerCase() === 'daily set');
+            const dailyH2 = h2s.find(h => {
+                const ht = (h.innerText || h.textContent || '').trim();
+                const low = ht.toLowerCase();
+                return ht.startsWith('每日活动') || low.startsWith('daily set');
+            });
             if (dailyH2) {
-                let sec = dailyH2.parentElement;
-                while (sec && sec !== document.body) {
-                    const links = sec.querySelectorAll('a[href]');
-                    if (links.length >= 1 && links.length <= 6 && !sec.querySelector('h2 ~ h2')) {
-                        break;
-                    }
-                    if (sec.querySelectorAll('h2').length > 1) {
-                        // went too high; step back? walk children of sec instead
-                        break;
-                    }
-                    sec = sec.parentElement;
-                }
-                // Find the closest container holding Daily Set cards and NOT holding other H2 sections
-                let container = dailyH2.parentElement;
-                for (let i = 0; i < 6 && container; i++) {
-                    const otherH2s = Array.from(container.querySelectorAll('h2')).filter(h => h !== dailyH2);
-                    if (otherH2s.length > 0) {
-                        container = container.previousElementSibling || dailyH2.parentElement;
-                        break;
-                    }
-                    if (container.querySelectorAll('a[href]').length >= 3) break;
-                    container = container.parentElement;
-                }
-
-                // Safer: find all 'a' elements that appear in DOM between dailyH2 and the next H2
                 const allEls = Array.from(document.querySelectorAll('h2, a[href]'));
                 let inDaily = false;
                 const seen = new Set();
                 for (const el of allEls) {
                     if (el.tagName === 'H2') {
-                        const ht = (el.innerText || '').trim();
                         if (el === dailyH2) { inDaily = true; continue; }
                         if (inDaily) break;
                         continue;
@@ -249,24 +240,36 @@ class RewardsInspector:
                     if (!inDaily) continue;
                     const href = el.getAttribute('href') || '';
                     if (!href || href.includes('/redeem') || href.includes('/refer')) continue;
-                    const lines = (el.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
-                    if (lines.length === 0) continue;
-                    const title = lines[0];
-                    if (seen.has(title)) continue;
-                    seen.add(title);
 
-                    const fullText = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    const rawText = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+                    const lines = rawText.split('\n').map(s => s.trim()).filter(Boolean);
+                    let url = href;
+                    if (url.startsWith('/')) url = 'https://rewards.bing.com' + url;
+
+                    let title = lines.length > 0 ? lines[0] : '';
+                    if (!title) {
+                        try {
+                            const u = new URL(url, location.origin);
+                            const q = u.searchParams.get('q');
+                            if (q) title = q.trim();
+                        } catch (e) {}
+                    }
+                    if (!title) title = '每日活动';
+                    if (seen.has(title) && seen.has(url)) continue;
+                    seen.add(title);
+                    seen.add(url);
+
+                    const fullText = rawText.replace(/\s+/g, ' ').trim();
                     let pts = 0;
                     const pm = fullText.match(/\+\s*(\d+)/) || fullText.match(/\b(\d+)\s*(?:已完成|Completed)?\s*$/i);
                     if (pm) pts = parseInt(pm[1], 10);
+                    if (!pts && /dailyset|rewards/i.test(url)) pts = 10;
 
                     const hasCheck = el.innerHTML.includes('CheckMark') ||
                                      el.innerHTML.includes('viewBox="0 0 7 6"') ||
                                      /(?:^|\s)已完成(?:\s|$)/i.test(fullText) ||
                                      /(?:^|\s)Completed(?:\s|$)/i.test(fullText);
                     const locked = /未解锁|locked|仅限/i.test(fullText);
-                    let url = href;
-                    if (url.startsWith('/')) url = 'https://rewards.bing.com' + url;
 
                     result.dailySetCards.push({
                         title,
@@ -547,6 +550,16 @@ class RewardsInspector:
         earn = earn_bundle.get("earn") or {}
         return (earn.get("streakTiles") or {}).get("edgeBrowse")
 
+    def get_mobile_app_tile(self) -> Optional[Dict[str, Any]]:
+        """Read Mobile App check-in tile from /dashboard, falling back to /earn streakTiles."""
+        dash = self._parse_dashboard()
+        tile = (dash.get("activities") or {}).get("mobileApp")
+        if tile:
+            return tile
+        earn_bundle = self._parse_earn_page(include_search_breakdown=False)
+        earn = earn_bundle.get("earn") or {}
+        return (earn.get("streakTiles") or {}).get("mobileApp")
+
     def get_search_status_only(self) -> SearchStatus:
         """Fast helper for BingSearcher to check real live search points."""
         if "rewards.bing.com/earn" not in (self.driver.current_url or "").lower():
@@ -684,7 +697,7 @@ class RewardsInspector:
         if ds_cur < ds_tgt or any(not c.completed and not c.locked for c in ds_cards):
             missing.append(f"每日活动 ({ds_cur}/{ds_tgt})")
         pending_ed = [c for c in ed_cards if not c.completed and not c.locked]
-        if pending_ed or (ed_max_pts > 0 and ed_cur_pts < ed_max_pts):
+        if pending_ed or (not ed_cards and ed_max_pts > 0 and ed_cur_pts < ed_max_pts):
             missing.append(f"日常任务 ({ed_cur_pts}/{ed_max_pts})")
         if mob_status.available and not mob_status.completed:
             missing.append(f"移动应用签到 ({mob_status.current}/{mob_status.target})")

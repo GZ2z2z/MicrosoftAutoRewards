@@ -20,7 +20,7 @@ from app.logger import logger
 from app.models import CardTask
 
 
-def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=None) -> bool:
+def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=None, is_retry: bool = False) -> bool:
     if stop_event and stop_event.is_set():
         return False
 
@@ -32,17 +32,26 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
     clicked = False
     try:
         links = driver.find_elements(By.CSS_SELECTOR, "a[href]")
+        target_el = None
+        card_url_tail = card.url.replace("https://rewards.bing.com", "") if card.url else ""
         for el in links:
+            if not el.is_displayed():
+                continue
             txt = (el.text or "").strip()
-            if card.title in txt and el.is_displayed():
-                driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", el)
-                time.sleep(0.6)
-                try:
-                    ActionChains(driver).move_to_element(el).pause(0.2).click().perform()
-                except Exception:
-                    driver.execute_script("arguments[0].click();", el)
-                clicked = True
+            href = (el.get_attribute("href") or "").strip()
+            if (card.title and card.title != "每日活动" and card.title in txt) or (
+                card.url and href and (href == card.url or (card_url_tail and href.endswith(card_url_tail)))
+            ):
+                target_el = el
                 break
+        if target_el is not None:
+            driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", target_el)
+            time.sleep(0.6)
+            try:
+                ActionChains(driver).move_to_element(target_el).pause(0.2).click().perform()
+            except Exception:
+                driver.execute_script("arguments[0].click();", target_el)
+            clicked = True
     except Exception:
         pass
 
@@ -51,7 +60,7 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
         logger.info(f"直接打开任务链接: {target_url[:80]}", "daily")
         driver.execute_script("window.open(arguments[0], '_blank');", target_url)
 
-    time.sleep(3.0)
+    time.sleep(3.5 if is_retry else 3.0)
     new_windows = set(driver.window_handles) - initial_windows
 
     if new_windows:
@@ -71,21 +80,24 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
         _handle_punchcard(driver, stop_event=stop_event)
     else:
         solve_page_activities(driver, stop_event=stop_event)
-        logger.info("保持前台视口 8 秒等待积分信标确认...", "daily")
-        human_sleep(7.5, 9.0, stop_event)
+        wait_low, wait_high = (10.5, 12.5) if is_retry else (7.5, 9.0)
+        logger.info(f"保持前台视口 {int(round(wait_low))} 秒等待积分信标确认...", "daily")
+        human_sleep(wait_low, wait_high, stop_event)
 
-    # Close new tab or navigate back
-    if new_windows:
-        try:
-            driver.close()
-        except Exception:
-            pass
-        try:
-            driver.switch_to.window(initial_window)
-        except Exception:
-            if driver.window_handles:
-                driver.switch_to.window(driver.window_handles[0])
-    else:
+    # Close any extra tabs opened during execution and return to initial window
+    for h in list(driver.window_handles):
+        if h not in initial_windows:
+            try:
+                driver.switch_to.window(h)
+                driver.close()
+            except Exception:
+                pass
+    try:
+        driver.switch_to.window(initial_window)
+    except Exception:
+        if driver.window_handles:
+            driver.switch_to.window(driver.window_handles[0])
+    if not new_windows:
         driver.get(return_url)
         wait_for_document_ready(driver, 15)
 
@@ -313,10 +325,10 @@ def run_daily_set(driver, inspector: RewardsInspector, stop_event=None) -> Dict[
 
         # Verify card status; retry once if still uncompleted
         refreshed = inspector._parse_dashboard().get("dailySetCards") or []
-        match = next((x for x in refreshed if x["title"] == card.title), None)
+        match = next((x for x in refreshed if x["title"] == card.title or (card.url and x.get("url") == card.url)), None)
         if match and not match.get("completed"):
             logger.warn(f"【{card.title}】首次核验未打勾，正在重试一次...", "daily")
-            _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event)
+            _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event, is_retry=True)
             driver.get(DASHBOARD_URL)
             wait_for_document_ready(driver, 15)
             time.sleep(3.0)

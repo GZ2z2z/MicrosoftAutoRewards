@@ -8,6 +8,7 @@ automatically on subsequent days without needing a phone.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.parse
 import uuid
@@ -34,6 +35,12 @@ MOBILE_UA = (
     "(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36 BingSapphire/32.2.430730002"
 )
 MOBILE_APP_ID = "SAAndroid/32.2.430730002"
+
+BING_MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36 BingSearch/29.7.420920001"
+)
+BING_MOBILE_APP_ID = "BingAndroid/29.7.420920001"
 
 
 def _load_token_cache(token_path: Path) -> Dict[str, Any]:
@@ -187,21 +194,43 @@ def ensure_access_token(driver, account: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _build_mobile_headers(access_token: str, country: str = "cn") -> Dict[str, str]:
+def _build_mobile_headers(
+    access_token: str,
+    country: str = "cn",
+    app_mode: str = "startapp",
+) -> Dict[str, str]:
+    is_bing = app_mode == "bingapp"
     return {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json; charset=UTF-8",
-        "User-Agent": MOBILE_UA,
-        "X-Rewards-AppId": MOBILE_APP_ID,
-        "X-Rewards-PartnerId": "startapp",
+        "User-Agent": BING_MOBILE_UA if is_bing else MOBILE_UA,
+        "X-Rewards-AppId": BING_MOBILE_APP_ID if is_bing else MOBILE_APP_ID,
+        "X-Rewards-PartnerId": "bingapp" if is_bing else "startapp",
         "X-Rewards-IsMobile": "true",
         "X-Rewards-Country": country.lower(),
         "X-Rewards-Language": "zh-hans",
     }
 
 
-def _fetch_dapi_me(access_token: str) -> Dict[str, Any]:
-    headers = _build_mobile_headers(access_token, "cn")
+def _is_same_local_date(iso_str: str) -> bool:
+    """Compare an ISO timestamp (UTC/aware) against today's local calendar date."""
+    raw = (iso_str or "").strip()
+    if not raw:
+        return False
+    try:
+        cleaned = re.sub(r"\.(\d{6})\d+", r".\1", raw)
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().date() == datetime.now().date()
+    except Exception:
+        return raw.startswith(datetime.now().strftime("%Y-%m-%d"))
+
+
+def _fetch_dapi_me(access_token: str, country: str = "cn") -> Dict[str, Any]:
+    headers = _build_mobile_headers(access_token, country)
     resp = requests.get(
         DAPI_ME,
         params={"channel": "SAAndroid", "options": "613"},
@@ -212,6 +241,73 @@ def _fetch_dapi_me(access_token: str) -> Dict[str, Any]:
         return resp.json()
     logger.warn(f"DAPI /me 请求返回 {resp.status_code}: {resp.text[:200]}", "mobile")
     return {}
+
+
+def _detect_dashboard_shop_country(driver) -> str:
+    """Detect current market 2-letter code from /redeem/<cc> link on /dashboard."""
+    if driver is None:
+        return ""
+    try:
+        hrefs = driver.execute_script(
+            "return Array.from(document.querySelectorAll('a[href*=\"/redeem/\"]')).map(a => a.getAttribute('href') || '');"
+        ) or []
+        for h in hrefs:
+            m = re.search(r"/redeem/([a-z]{2})(?:\b|[/?#])", str(h), re.I)
+            if m:
+                code = m.group(1).lower()
+                if code not in ("sk", "or"):  # ignore /redeem/sku or orderhistory prefixes
+                    return code
+    except Exception:
+        pass
+    return ""
+
+
+def _detect_exit_ip_country() -> str:
+    """Best-effort fast exit IP 2-letter country code lookup."""
+    for url, is_json in (
+        ("https://api.country.is", True),
+        ("https://ipinfo.io/country", False),
+    ):
+        try:
+            r = requests.get(url, timeout=2.5)
+            if r.status_code == 200:
+                code = (r.json().get("country", "") if is_json else r.text).strip().lower()
+                if len(code) == 2 and code.isalpha():
+                    return code
+        except Exception:
+            continue
+    return ""
+
+
+def _post_type_103(access_token: str, country: str, app_mode: str = "startapp") -> tuple[int, int, str]:
+    """Send type=103 mobile daily streak heartbeat and return (status_code, activity_p, preview)."""
+    headers = _build_mobile_headers(access_token, country, app_mode=app_mode)
+    utc_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    try:
+        r = requests.post(
+            DAPI_ACTIVITIES,
+            headers=headers,
+            json={
+                "id": str(uuid.uuid4()),
+                "timestamp": utc_ts,
+                "type": 103,
+                "amount": 1,
+                "country": country,
+                "retry_in_background": True,
+            },
+            timeout=15,
+        )
+        act_p = 0
+        try:
+            act_p = int(((r.json().get("response") or {}).get("activity") or {}).get("p", 0) or 0)
+        except Exception:
+            pass
+        label = "BingAndroid" if app_mode == "bingapp" else "SAAndroid"
+        logger.info(f"DAPI 移动连续心跳响应 ({label}/{country}) [{r.status_code}] p={act_p}: {r.text[:200]}", "mobile")
+        return r.status_code, act_p, r.text[:220]
+    except Exception as e:
+        logger.warn(f"DAPI 移动连续心跳异常 ({app_mode}/{country}): {e}", "mobile")
+        return 0, 0, ""
 
 
 def _run_read_to_earn_http(resp_obj: Dict[str, Any], headers: Dict[str, str], country: str, stop_event=None) -> bool:
@@ -244,6 +340,7 @@ def _run_read_to_earn_http(resp_obj: Dict[str, Any], headers: Dict[str, str], co
                     try:
                         act_p = ((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0)
                         if not act_p:
+                            logger.info(f"阅读任务 ({offer_id}) 当前返回 p=0（可能受区域/今日已达上限限制），停止循环。", "mobile")
                             break
                     except Exception:
                         pass
@@ -271,6 +368,8 @@ def run_mobile_checkin(
     else:
         dash = inspector._parse_dashboard()
         mob_tile = (dash.get("activities") or {}).get("mobileApp")
+
+    shop_country = _detect_dashboard_shop_country(driver)
 
     if mob_tile and mob_tile["current"] >= mob_tile["target"]:
         if skip_read_to_earn:
@@ -375,24 +474,7 @@ def run_mobile_checkin(
 
         if r.status_code in (200, 201):
             checkin_ok = True
-            # Also send type=103 streak heartbeat in case account uses both
-            try:
-                utc_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                requests.post(
-                    DAPI_ACTIVITIES,
-                    headers=headers,
-                    json={
-                        "id": str(uuid.uuid4()),
-                        "timestamp": utc_ts,
-                        "type": 103,
-                        "amount": 1,
-                        "country": country,
-                        "retry_in_background": True,
-                    },
-                    timeout=15,
-                )
-            except Exception:
-                pass
+            _post_type_103(token, country, app_mode="startapp")
     except Exception as e:
         logger.warn(f"DAPI 签到请求异常: {e}", "mobile")
 
@@ -401,16 +483,15 @@ def run_mobile_checkin(
     if not skip_read_to_earn:
         read_checked = _run_read_to_earn_http(resp_obj, headers, country, stop_event)
 
-    # Check DAPI Gamification_Sapphire_DailyCheckIn_Promotion status
+    # Check DAPI Gamification_Sapphire_DailyCheckIn_Promotion status using local date
     sapphire_done_today = False
     try:
-        after_me = _fetch_dapi_me(token)
+        after_me = _fetch_dapi_me(token, country=country)
         after_resp = after_me.get("response") or after_me
-        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         for p in (after_resp.get("promotions") or []):
             if "DailyCheckIn" in p.get("name", ""):
                 lu = str((p.get("attributes") or {}).get("last_updated", ""))
-                if lu.startswith(today_prefix):
+                if _is_same_local_date(lu):
                     sapphire_done_today = True
                     logger.info(
                         f"DAPI 移动签到记录已更新 (progress={(p.get('attributes') or {}).get('progress')}, last_updated={lu[:19]})",
@@ -419,15 +500,53 @@ def run_mobile_checkin(
     except Exception:
         pass
 
-    # Verify on real /dashboard UI
+    # Verify on /dashboard or /earn streak tiles
     time.sleep(2.5)
-    driver.get(DASHBOARD_URL)
-    time.sleep(3.5)
-    verify_dash = inspector._parse_dashboard()
-    verify_tile = (verify_dash.get("activities") or {}).get("mobileApp")
+    verify_tile = inspector.get_mobile_app_tile()
+    if not shop_country:
+        shop_country = _detect_dashboard_shop_country(driver)
+
+    # If still incomplete (e.g. US/cross-region account on proxy-less server), retry type=103
+    # with the server's actual exit IP / dashboard shop region under startapp protocol.
+    winning_country = ""
+    if verify_tile and verify_tile["current"] < verify_tile["target"]:
+        ip_country = _detect_exit_ip_country()
+        fallback_countries = []
+        for c in (ip_country, shop_country, "cn", "tw"):
+            c_low = (c or "").strip().lower()
+            if len(c_low) == 2 and c_low.isalpha() and c_low != country.lower() and c_low not in fallback_countries:
+                fallback_countries.append(c_low)
+
+        if fallback_countries:
+            logger.info(
+                f"账户区域 [{country}] 尚未点亮 1/1，尝试按当前出口/商店地区候选项 {fallback_countries} 提交连续打卡...",
+                "mobile",
+            )
+        for alt_c in fallback_countries:
+            if stop_event and stop_event.is_set():
+                break
+            _, act_p, _ = _post_type_103(token, alt_c, app_mode="startapp")
+            if act_p > 0:
+                winning_country = alt_c
+                logger.success(f"通过匹配地区 [{alt_c}] 成功触发移动端连续打卡 (+{act_p} 分)！", "mobile")
+                break
+
+        if fallback_countries:
+            time.sleep(2.0)
+            verify_tile = inspector.get_mobile_app_tile()
+
+        # Secondary BingAndroid fallback only if still incomplete
+        if verify_tile and verify_tile["current"] < verify_tile["target"]:
+            _post_type_103(token, ip_country or shop_country or country, app_mode="bingapp")
+            time.sleep(2.0)
+            verify_tile = inspector.get_mobile_app_tile()
+
+        if winning_country and not skip_read_to_earn:
+            _run_read_to_earn_http(resp_obj, _build_mobile_headers(token, winning_country), winning_country, stop_event)
 
     if verify_tile:
         is_done = verify_tile["current"] >= verify_tile["target"]
+        geo_blocked = bool(not is_done and (sapphire_done_today or checkin_ok))
         if is_done:
             logger.success(
                 f"移动应用每日签到核验成功: {verify_tile['current']}/{verify_tile['target']}！",
@@ -435,7 +554,7 @@ def run_mobile_checkin(
             )
         else:
             logger.warn(
-                f"移动应用 DAPI 签到已触发 (sapphire_done={sapphire_done_today})，但仪表盘卡片仍显示 {verify_tile['current']}/{verify_tile['target']}。",
+                f"移动应用打卡后仍显示 {verify_tile['current']}/{verify_tile['target']}（已尝试账户区 [{country}] 及出口/商店候选区，可能需真机 Bing App 激活）。",
                 "mobile",
             )
         return {
@@ -446,6 +565,7 @@ def run_mobile_checkin(
             "api_ok": checkin_ok,
             "sapphire_done": sapphire_done_today,
             "read_to_earn_checked": read_checked,
+            "geo_blocked": geo_blocked,
         }
 
     return {
@@ -454,4 +574,5 @@ def run_mobile_checkin(
         "api_ok": checkin_ok,
         "sapphire_done": sapphire_done_today,
         "read_to_earn_checked": read_checked,
+        "geo_blocked": False,
     }

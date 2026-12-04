@@ -130,8 +130,8 @@ def _save_account_status(
         "last_error": error,
     }
     if prev.get("date") == today_str:
-        for flag_key in ("punchcards_checked_date", "mobile_read_checked_date"):
-            if prev.get(flag_key):
+        for flag_key in ("punchcards_checked_date", "mobile_read_checked_date", "mobile_attempted_date", "mobile_geo_blocked"):
+            if flag_key in prev and prev.get(flag_key) is not None:
                 payload[flag_key] = prev[flag_key]
     if extra_flags:
         for k, v in extra_flags.items():
@@ -220,11 +220,12 @@ class RewardsOrchestrator:
             logger.set_progress(True, "inspect", 60, "正在读取每日活动、日常任务、搜索额度与打卡状态...", acc_id)
             snap = inspector.fetch_full_snapshot(save_cache=True)
             _save_account_status(acc_id, snap)
+            edge_txt = f"{snap.edge_browse.current_min}/{snap.edge_browse.target_min} 分钟" if snap.edge_browse.available else "无此项"
             logger.success(
                 f"实时检测完成 | 总积分: {snap.total_points} | 搜索: {snap.search.current}/{snap.search.max_points} | "
                 f"日常: {snap.earn_daily_points_current}/{snap.earn_daily_points_max} | "
                 f"移动签到: {snap.mobile_checkin.current}/{snap.mobile_checkin.target} | "
-                f"Edge: {snap.edge_browse.current_min}/{snap.edge_browse.target_min} 分钟",
+                f"Edge: {edge_txt}",
                 "inspector",
             )
             return snap.to_dict()
@@ -422,7 +423,9 @@ class RewardsOrchestrator:
             # 2. Earn Daily Tasks & Punch Cards
             if "earn_tasks" in run_set and not self._stop_event.is_set():
                 has_pending_daily = any(not c.completed and not c.locked for c in pre_snap.earn_daily_cards) or (
-                    pre_snap.earn_daily_points_max > 0 and pre_snap.earn_daily_points_current < pre_snap.earn_daily_points_max
+                    not pre_snap.earn_daily_cards
+                    and pre_snap.earn_daily_points_max > 0
+                    and pre_snap.earn_daily_points_current < pre_snap.earn_daily_points_max
                 )
                 has_pending_punch = any(not c.completed and not c.locked for c in pre_snap.punch_cards)
                 punch_checked_today = (
@@ -444,9 +447,18 @@ class RewardsOrchestrator:
                     prev_status.get("date") == today_str
                     and prev_status.get("mobile_read_checked_date") == today_str
                 )
+                mob_attempted_today = (
+                    prev_status.get("date") == today_str
+                    and prev_status.get("mobile_attempted_date") == today_str
+                )
                 if not explicit_single and pre_snap.mobile_checkin.completed and mob_read_checked:
                     logger.success(
                         f"移动应用每日签到与阅读任务已完成 ({pre_snap.mobile_checkin.current}/{pre_snap.mobile_checkin.target})，零开销跳过。",
+                        "mobile",
+                    )
+                elif not explicit_single and mob_attempted_today and prev_status.get("mobile_geo_blocked"):
+                    logger.info(
+                        "今日已完成移动应用基础 DAPI 签到；连续打卡 (0/1) 受无代理 IP 区域限制今日已跳过重复探测。",
                         "mobile",
                     )
                 else:
@@ -472,6 +484,8 @@ class RewardsOrchestrator:
                         did_work = True
                     if mob_res.get("read_to_earn_checked"):
                         extra_flags["mobile_read_checked_date"] = today_str
+                    extra_flags["mobile_attempted_date"] = today_str
+                    extra_flags["mobile_geo_blocked"] = bool(mob_res.get("geo_blocked"))
 
             # 4. Bing PC Search (near end so task searches count first)
             if "bing_search" in run_set and not self._stop_event.is_set():

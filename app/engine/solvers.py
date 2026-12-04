@@ -14,12 +14,71 @@ from app.engine.browser import human_sleep, simulate_scroll
 from app.logger import logger
 
 
+def _trigger_bing_search_offer_engagement(driver, stop_event=None):
+    """
+    For Bing SERP URL-offer tasks (e.g. REWARDSQUIZ_DailySet_UrlOffer / BTDSUOID),
+    wake the Bing Rewards corner flyout and simulate an organic SERP click-through.
+    """
+    cur_url = (driver.current_url or "").lower()
+    if "bing.com/search" not in cur_url:
+        return
+
+    simulate_scroll(driver, steps=2, stop_event=stop_event)
+    try:
+        # Wake Bing header Rewards widget (#id_rh_w / #id_rc / #id_rh)
+        clicked_badge = driver.execute_script(
+            """
+            const badge = document.querySelector('#id_rh_w, #id_rc, a#id_rh');
+            if (badge) { badge.click(); return true; }
+            return false;
+            """
+        )
+        if clicked_badge:
+            human_sleep(1.5, 2.2, stop_event)
+            driver.execute_script(
+                "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));"
+            )
+    except Exception:
+        pass
+
+    if any(k in cur_url for k in ("urloffer", "btdsuoid", "rewardsquiz", "filters=")):
+        search_tab = driver.current_window_handle
+        try:
+            res_url = driver.execute_script(
+                """
+                const a = document.querySelector('#b_results li.b_algo h2 a[href^="http"]');
+                return a ? a.href : '';
+                """
+            )
+            if res_url:
+                before = set(driver.window_handles)
+                driver.execute_script("window.open(arguments[0], '_blank');", res_url)
+                human_sleep(2.2, 3.0, stop_event)
+                for h in list(driver.window_handles):
+                    if h not in before:
+                        try:
+                            driver.switch_to.window(h)
+                            driver.close()
+                        except Exception:
+                            pass
+                try:
+                    driver.switch_to.window(search_tab)
+                except Exception:
+                    if driver.window_handles:
+                        driver.switch_to.window(driver.window_handles[0])
+        except Exception:
+            try:
+                driver.switch_to.window(search_tab)
+            except Exception:
+                pass
+
+
 def solve_page_activities(driver, stop_event=None) -> str:
     """
     Detect and solve the active page's Rewards activity.
     Returns activity type handled: 'puzzle' | 'poll' | 'quiz' | 'this_or_that' | 'browse'.
     """
-    human_sleep(2.0, 2.8, stop_event)
+    human_sleep(2.2, 3.0, stop_event)
     if stop_event and stop_event.is_set():
         return "stopped"
 
@@ -31,6 +90,21 @@ def solve_page_activities(driver, stop_event=None) -> str:
         return "quiz"
     if solve_this_or_that(driver, stop_event):
         return "this_or_that"
+
+    # Wait briefly for delayed Bing Rewards overlays and re-check interactive widgets once
+    cur_url = (driver.current_url or "").lower()
+    if "bing.com/search" in cur_url:
+        human_sleep(1.8, 2.5, stop_event)
+        if stop_event and stop_event.is_set():
+            return "stopped"
+        if solve_poll(driver, stop_event):
+            return "poll"
+        if solve_quiz(driver, stop_event):
+            return "quiz"
+        if solve_this_or_that(driver, stop_event):
+            return "this_or_that"
+        _trigger_bing_search_offer_engagement(driver, stop_event)
+        return "browse"
 
     simulate_scroll(driver, steps=3, stop_event=stop_event)
     human_sleep(4.0, 6.0, stop_event)
@@ -98,55 +172,81 @@ def solve_poll(driver, stop_event=None) -> bool:
     return False
 
 
-def solve_quiz(driver, stop_event=None) -> bool:
-    try:
-        start_btns = driver.find_elements(
-            By.CSS_SELECTOR,
-            "#rqStartQuiz, input[id*='StartQuiz'], input[value*='quiz'], input[value*='开始'], button[id*='StartQuiz']",
-        )
-        for b in start_btns:
-            if b.is_displayed():
-                driver.execute_script("arguments[0].click();", b)
-                human_sleep(1.4, 2.2, stop_event)
-                break
+def _click_first_visible(driver, css_selector: str) -> bool:
+    for el in driver.find_elements(By.CSS_SELECTOR, css_selector):
+        try:
+            if el.is_displayed():
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                driver.execute_script("arguments[0].click();", el)
+                return True
+        except Exception:
+            continue
+    return False
 
-        answered = False
-        for _ in range(18):
+
+def solve_quiz(driver, stop_event=None) -> bool:
+    """Solve classic Bing Rewards quizzes as well as BingQA (.btq_main) magazine quizzes."""
+    answered = False
+    try:
+        if _click_first_visible(
+            driver,
+            "#rqStartQuiz, input[id*='StartQuiz'], input[value*='quiz'], input[value*='开始'], button[id*='StartQuiz']",
+        ):
+            human_sleep(1.4, 2.2, stop_event)
+
+        option_selector = (
+            "input[name='rqAnswerOption'], .rqOption:not(.wrongOption):not(.rqDisabled), "
+            ".rq_button, .btOptionCard, div.wk_Circle, .wk_Option, div[id^='Option'], [data-option], "
+            ".btq_quesP:not(.btq_hideCompulsary) .btq_opts a.acf-button-standard__link, "
+            ".btq_opts a.acf-button-standard__link"
+        )
+        next_selector = (
+            ".btq_viewRes a, .btq_viewRes button, "
+            ".btq_nxtQues button, .btq_nxtQues a, "
+            "#rqAnswerOptionNext, input[value*='Next'], input[value*='下一题'], button[id*='Next']"
+        )
+
+        for _ in range(24):
             if stop_event and stop_event.is_set():
                 return answered
-            options = driver.find_elements(
-                By.CSS_SELECTOR,
-                "input[name='rqAnswerOption'], .rqOption:not(.wrongOption):not(.rqDisabled), .rq_button, .btOptionCard, [data-option]",
-            )
-            visible = [o for o in options if o.is_displayed()]
-            if not visible:
-                next_btns = driver.find_elements(
-                    By.CSS_SELECTOR,
-                    "#rqAnswerOptionNext, input[value*='Next'], input[value*='下一题'], button[id*='Next']",
-                )
-                next_vis = [nb for nb in next_btns if nb.is_displayed()]
-                if next_vis:
-                    driver.execute_script("arguments[0].click();", next_vis[0])
-                    human_sleep(1.3, 2.2, stop_event)
+
+            options = driver.find_elements(By.CSS_SELECTOR, option_selector)
+            visible = []
+            for o in options:
+                try:
+                    if o.is_displayed():
+                        visible.append(o)
+                except Exception:
                     continue
-                header_text = driver.execute_script(
-                    "return (document.querySelector('.rqHeader, #rqHeader, .c-heading, #quizCompleteContainer') || {}).innerText || '';"
+
+            if not visible:
+                if _click_first_visible(driver, next_selector):
+                    answered = True
+                    human_sleep(2.4, 3.4, stop_event)
+                    continue
+                summary_text = driver.execute_script(
+                    "return ((document.querySelector('.rqHeader, #rqHeader, .c-heading, #quizCompleteContainer, .btq_main') || {}).innerText || '') "
+                    "+ (document.querySelector('.btq_sumPromoLink') ? ' __btq_done__' : '');"
                 )
-                if any(kw in (header_text or "").lower() for kw in ["完成", "恭喜", "congratulations", "earned"]):
-                    return True
+                if any(kw in (summary_text or "").lower() for kw in ["完成", "恭喜", "congratulations", "earned", "你答对了", "__btq_done__"]):
+                    answered = True
+                    break
                 break
 
             choice = random.choice(visible)
+            is_link = (choice.tag_name or "").lower() == "a"
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", choice)
             driver.execute_script("arguments[0].click();", choice)
             answered = True
-            human_sleep(1.2, 2.0, stop_event)
+            wait_range = (2.6, 3.6) if is_link else (1.2, 2.0)
+            human_sleep(wait_range[0], wait_range[1], stop_event)
 
         if answered:
             logger.success("已完成问答测验。", "solver")
         return answered
-    except Exception:
-        pass
-    return False
+    except Exception as exc:
+        logger.warn(f"问答测验执行中断: {exc}", "solver")
+        return answered
 
 
 def solve_this_or_that(driver, stop_event=None) -> bool:

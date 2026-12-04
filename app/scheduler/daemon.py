@@ -46,6 +46,15 @@ def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = Fals
         return False
 
     st = load_account_status(account_id)
+    missing = st.get("missing_tasks") or []
+    if (
+        st.get("date") == now.date().isoformat()
+        and st.get("mobile_geo_blocked")
+        and missing
+        and all(isinstance(t, str) and t.startswith("移动应用签到") for t in missing)
+    ):
+        return False
+
     last_attempt = st.get("last_attempt_at")
     if last_attempt:
         try:
