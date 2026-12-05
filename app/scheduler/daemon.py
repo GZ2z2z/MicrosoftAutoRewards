@@ -9,7 +9,9 @@ and instant cycle cancellation for the Stop button.
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -28,6 +30,7 @@ from app.logger import logger
 
 POLL_INTERVAL_SECONDS = 30.0
 OFFLINE_BACKOFF_SECONDS = 300.0
+MAX_DAILY_RUNS_PER_ACCOUNT = 2  # 1 initial run + at most 1 retry per day
 _SLEEP_POLL_CHUNK_SECONDS = 0.2
 _NETWORK_PROBES = (
     ("223.5.5.5", 443),
@@ -96,36 +99,44 @@ def get_daily_jitter_minutes(sched_cfg: dict, today: Optional[date] = None) -> i
     state_file = _get_schedule_state_file()
 
     with _STATE_LOCK:
-        if state_file.exists():
-            try:
-                raw = json.loads(state_file.read_text(encoding="utf-8"))
-                if (
-                    isinstance(raw, dict)
-                    and raw.get("date") == today_str
-                    and raw.get("max_jitter_min") == max_jitter
-                    and isinstance(raw.get("jitter_min"), int)
-                    and 0 <= raw["jitter_min"] <= max_jitter
-                ):
-                    return raw["jitter_min"]
-            except Exception:
-                pass
-
-        jitter_min = random.randint(0, max_jitter)
-        eff_total = min(23 * 60 + 59, base_h * 60 + base_m + jitter_min)
-        payload = {
-            "date": today_str,
-            "base_time": f"{base_h:02d}:{base_m:02d}",
-            "max_jitter_min": max_jitter,
-            "jitter_min": jitter_min,
-            "effective_time": f"{eff_total // 60:02d}:{eff_total % 60:02d}",
-        }
+        lock_fn = getattr(app_config, "file_lock", None)
+        lock_ctx = lock_fn(state_file.with_name(".schedule_state.lock"), timeout=3.0) if callable(lock_fn) else None
+        if lock_ctx is not None:
+            lock_ctx.__enter__()
         try:
-            _write_json_atomic(state_file, payload)
-            return jitter_min
-        except Exception:
-            # Read-only fallback: deterministic per date so repeated polls remain stable
-            digest = hashlib.sha256(f"{today_str}:{max_jitter}".encode("utf-8")).digest()
-            return int.from_bytes(digest[:4], "big") % (max_jitter + 1)
+            if state_file.exists():
+                try:
+                    raw = json.loads(state_file.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(raw, dict)
+                        and raw.get("date") == today_str
+                        and raw.get("max_jitter_min") == max_jitter
+                        and isinstance(raw.get("jitter_min"), int)
+                        and 0 <= raw["jitter_min"] <= max_jitter
+                    ):
+                        return raw["jitter_min"]
+                except Exception:
+                    pass
+
+            jitter_min = random.randint(0, max_jitter)
+            eff_total = min(23 * 60 + 59, base_h * 60 + base_m + jitter_min)
+            payload = {
+                "date": today_str,
+                "base_time": f"{base_h:02d}:{base_m:02d}",
+                "max_jitter_min": max_jitter,
+                "jitter_min": jitter_min,
+                "effective_time": f"{eff_total // 60:02d}:{eff_total % 60:02d}",
+            }
+            try:
+                _write_json_atomic(state_file, payload)
+                return jitter_min
+            except Exception:
+                # Read-only fallback: deterministic per date so repeated polls remain stable
+                digest = hashlib.sha256(f"{today_str}:{max_jitter}".encode("utf-8")).digest()
+                return int.from_bytes(digest[:4], "big") % (max_jitter + 1)
+        finally:
+            if lock_ctx is not None:
+                lock_ctx.__exit__(None, None, None)
 
 
 def get_effective_start_time(sched_cfg: dict, today: Optional[date] = None) -> tuple[int, int]:
@@ -203,9 +214,16 @@ def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = Fals
         return False
 
     st = load_account_status(account_id)
+    today_str = now.date().isoformat()
+    max_attempts = _safe_int(sched_cfg.get("max_daily_attempts", MAX_DAILY_RUNS_PER_ACCOUNT), MAX_DAILY_RUNS_PER_ACCOUNT, 1, 10)
+    is_today_status = st.get("date") == today_str
+    attempts = _safe_int(st.get("daily_attempts", 0), 0, 0, 100) if is_today_status else 0
+    if is_today_status and attempts >= max_attempts:
+        return False
+
     missing = st.get("missing_tasks") or []
     if (
-        st.get("date") == now.date().isoformat()
+        is_today_status
         and st.get("mobile_geo_blocked")
         and missing
         and all(isinstance(t, str) and t.startswith("移动应用签到") for t in missing)
@@ -213,7 +231,7 @@ def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = Fals
         return False
 
     last_attempt = st.get("last_attempt_at")
-    if last_attempt:
+    if is_today_status and attempts > 0 and last_attempt:
         try:
             dt = datetime.strptime(last_attempt, "%Y-%m-%d %H:%M:%S")
             elapsed_min = (now - dt).total_seconds() / 60.0
@@ -223,6 +241,18 @@ def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = Fals
         except Exception:
             pass
     return True
+
+
+def _run_pipeline_accepts_force(fn: Any) -> bool:
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        sig = inspect.signature(target)
+        return "force" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return True
 
 
 def run_scheduled_cycle(
@@ -251,7 +281,29 @@ def run_scheduled_cycle(
     pending_accounts = [a for a in accounts if _should_run_account_now(a["id"], sched, force=force)]
     if not pending_accounts:
         if not quiet_when_idle:
-            logger.info("定时检查：今日启用账号均已完成或尚未到达设定时间。", "scheduler")
+            today_str = date.today().isoformat()
+            max_attempts = _safe_int(
+                sched.get("max_daily_attempts", MAX_DAILY_RUNS_PER_ACCOUNT),
+                MAX_DAILY_RUNS_PER_ACCOUNT,
+                1,
+                10,
+            )
+            capped = []
+            for a in accounts:
+                st = load_account_status(a["id"])
+                if (
+                    st.get("date") == today_str
+                    and not bool(st.get("completed"))
+                    and _safe_int(st.get("daily_attempts", 0), 0, 0, 100) >= max_attempts
+                ):
+                    capped.append(a.get("email") or a["id"])
+            if capped:
+                logger.info(
+                    f"定时检查：账号 {', '.join(capped)} 今日已达最大运行次数 ({max_attempts}/{max_attempts}，含 1 次补跑) 仍未完成，当天已禁止继续自动运行。",
+                    "scheduler",
+                )
+            else:
+                logger.info("定时检查：今日启用账号均已完成或尚未到达设定时间。", "scheduler")
         return 0
 
     if not _quick_network_ok():
@@ -313,8 +365,15 @@ def run_scheduled_cycle(
                 account_id=acc["id"],
             )
             logger.info(f"定时调度触发账号 【{acc.get('email', acc['id'])}】 自动打卡...", "scheduler")
-            orchestrator.run_pipeline(account_id=acc["id"], silent=True)
-            executed_count += 1
+            if hasattr(orchestrator, "_last_run_skipped"):
+                orchestrator._last_run_skipped = False
+            run_kwargs: Dict[str, Any] = {"account_id": acc["id"], "silent": True}
+            if force and _run_pipeline_accepts_force(orchestrator.run_pipeline):
+                run_kwargs["force"] = True
+            run_res = orchestrator.run_pipeline(**run_kwargs)
+            if run_res is not None or not getattr(orchestrator, "_last_run_skipped", False):
+                executed_count += 1
+            gc.collect()
 
             was_stopped_fn = getattr(orchestrator, "was_manually_stopped", None)
             manually_stopped = bool(was_stopped_fn()) if callable(was_stopped_fn) else False
@@ -323,6 +382,7 @@ def run_scheduled_cycle(
                 break
     finally:
         scheduler_daemon._end_cycle()
+        gc.collect()
 
     return 0
 

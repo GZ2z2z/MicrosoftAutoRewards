@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """
 Main execution orchestrator for Microsoft Rewards Desktop.
-Coordinates API-first zero-browser inspection, browser-free mobile DAPI check-in,
+Coordinates headless Edge inspection, browser-free mobile DAPI check-in,
 single-mode stealth Edge pipelines, cross-process profile/login locks,
 truthful status persistence, and graceful shutdown.
 """
 
 from __future__ import annotations
 
+import gc
+import inspect
 import json
 import os
 import random
@@ -259,23 +261,50 @@ def is_account_completed_today(account_id: str) -> bool:
     return st.get("date") == date.today().isoformat() and bool(st.get("completed"))
 
 
+def _safe_max_daily_attempts(sched_cfg: Optional[Dict[str, Any]], default: int = 2) -> int:
+    try:
+        raw = (sched_cfg or {}).get("max_daily_attempts", default)
+        if raw is None or isinstance(raw, bool):
+            return default
+        return max(1, min(10, int(raw)))
+    except Exception:
+        return default
+
+
 def _save_account_status(
     account_id: str,
     snapshot: Optional[DailySnapshot],
     gained: Optional[int] = None,
     error: Optional[str] = None,
     extra_flags: Optional[Dict[str, Any]] = None,
+    increment_attempt: bool = False,
+    update_last_attempt: Optional[bool] = None,
+    max_daily_attempts: int = 2,
 ) -> Dict[str, Any]:
     """
     Persist per-account daily status atomically.
     - When snapshot is None (e.g. error/abort), preserves existing same-day points/streak/completed/missing_tasks.
     - When gained is None (e.g. inspect_account or error), preserves existing same-day gained.
     - When gained is an int, accumulates same-day gained across multiple runs.
+    - Tracks same-day `daily_attempts` and `daily_limit_reached` against `max_daily_attempts`.
+    - Only overwrites `last_attempt_at` when `update_last_attempt=True` (or omitted with `increment_attempt=True`).
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     today_str = date.today().isoformat()
     prev = load_account_status(account_id)
     same_day = prev.get("date") == today_str
+
+    limit_cap = _safe_max_daily_attempts({"max_daily_attempts": max_daily_attempts}, default=2)
+    prev_attempts = int(prev.get("daily_attempts", 0) or 0) if same_day else 0
+    daily_attempts = prev_attempts + (1 if increment_attempt else 0)
+
+    should_update_last = bool(increment_attempt) if update_last_attempt is None else bool(update_last_attempt)
+    if should_update_last:
+        last_attempt_at = now_str
+    elif same_day:
+        last_attempt_at = prev.get("last_attempt_at")
+    else:
+        last_attempt_at = None
 
     prev_gained = int(prev.get("gained", 0) or 0) if same_day else 0
     if gained is None:
@@ -313,7 +342,9 @@ def _save_account_status(
         "streak": streak,
         "gained": total_gained,
         "missing_tasks": missing_tasks,
-        "last_attempt_at": now_str,
+        "daily_attempts": daily_attempts,
+        "daily_limit_reached": bool(not completed and daily_attempts >= limit_cap),
+        "last_attempt_at": last_attempt_at,
         "last_error": error,
     }
 
@@ -329,43 +360,53 @@ def _save_account_status(
 
     if extra_flags:
         for k, v in extra_flags.items():
-            if v is not None:
-                payload[k] = v
+            if v is None:
+                continue
+            # Never carry stale previous-day *_date flags into a rolled-over calendar date
+            if k.endswith("_date") and isinstance(v, str) and v != today_str:
+                continue
+            payload[k] = v
 
     atomic_write_json(get_status_file(account_id), payload)
     return payload
 
 
 def _resolve_inspect_browser_mode(b_cfg: Dict[str, Any], headless: Optional[bool]) -> str:
-    if headless is True:
-        return "headless"
+    """All task inspection/fetching runs strictly headless so no Edge window ever pops up."""
     if headless is False:
         return "visible"
-    if b_cfg.get("headless_for_tasks", False):
-        return "headless"
-    pref = str(b_cfg.get("edge_browse_mode", "background_window") or "background_window").strip().lower()
-    return pref if pref in ("visible", "background_window", "headless") else "background_window"
+    return "headless"
 
 
-def _resolve_pipeline_browser_mode(b_cfg: Dict[str, Any], silent: bool, run_set: Set[str]) -> str:
+def _resolve_pipeline_browser_mode(
+    b_cfg: Dict[str, Any],
+    silent: bool,
+    run_set: Set[str],
+    edge_already_done: bool = False,
+) -> str:
     """
     Select ONE consistent browser mode for the entire pipeline session.
-    Never flips mid-session from headless to headed (which leaks a fingerprint change).
+    - Strictly honors explicit `edge_browse_mode == "headless"` (never pops up a window).
+    - Uses `headless` whenever `edge_browse` is not needed or already completed today.
+    - Never flips mid-session from headless to headed.
     """
-    pref = str(b_cfg.get("edge_browse_mode", "background_window") or "background_window").strip().lower()
+    pref = str(b_cfg.get("edge_browse_mode", "headless") or "headless").strip().lower()
     if pref not in ("visible", "background_window", "headless"):
-        pref = "background_window"
-    headless_for_tasks = bool(b_cfg.get("headless_for_tasks", False))
-    needs_edge_telemetry = "edge_browse" in run_set
+        pref = "headless"
+    if pref == "headless":
+        return "headless"
+
+    headless_for_tasks = bool(b_cfg.get("headless_for_tasks", True))
+    needs_edge_telemetry = ("edge_browse" in run_set) and not edge_already_done
 
     if silent:
-        if (headless_for_tasks or pref == "headless") and not needs_edge_telemetry:
+        if headless_for_tasks and not needs_edge_telemetry:
             return "headless"
         return "background_window"
 
     if pref == "visible":
         return "visible"
-    if (headless_for_tasks or pref == "headless") and not needs_edge_telemetry:
+    if headless_for_tasks and not needs_edge_telemetry:
         return "headless"
     return "background_window"
 
@@ -401,6 +442,7 @@ class RewardsOrchestrator:
         self._running_account_id: Optional[str] = None
         self._abort_lock = threading.Lock()
         self._abort_in_progress: bool = False
+        self._last_run_skipped: bool = False
 
     def _set_active_driver(self, driver: Any) -> None:
         with self._state_lock:
@@ -437,8 +479,9 @@ class RewardsOrchestrator:
             return self._running_account_id
 
     def clear_stop(self) -> None:
-        """Reset stop flag at the beginning of a newly started explicit run."""
+        """Reset stop flag and prior manual-stop timestamp at the beginning of a new run."""
         self._stop_event.clear()
+        self._manual_stop_ts = 0.0
 
     def is_stop_requested(self) -> bool:
         return self._stop_event.is_set()
@@ -491,11 +534,27 @@ class RewardsOrchestrator:
             return is_profile_logging_in(target_dir)
         return False
 
+    def _cleanup_driver(self, drv: Any, skip_quit: bool = False) -> None:
+        """Invoke cleanup_driver_process, passing skip_quit=True when supported."""
+        if drv is None:
+            return
+        if skip_quit:
+            try:
+                side_effect = getattr(cleanup_driver_process, "side_effect", None)
+                target = side_effect if callable(side_effect) else cleanup_driver_process
+                sig = inspect.signature(target)
+                if "skip_quit" in sig.parameters:
+                    cleanup_driver_process(drv, skip_quit=True)
+                    return
+            except (TypeError, ValueError):
+                pass
+        cleanup_driver_process(drv)
+
     def _force_abort_driver(self, drv: Any) -> None:
         """
         Abort an active WebDriver without blocking on a hung HTTP command:
-        attempt drv.quit() briefly, then invoke cleanup_driver_process(drv) to
-        terminate msedgedriver/chromedriver and unblock any stuck Selenium call.
+        attempt drv.quit() briefly in a daemon thread, then terminate msedgedriver/chromedriver
+        via cleanup_driver_process(drv, skip_quit=True) so a hung quit() cannot block again.
         """
         if drv is None:
             return
@@ -514,7 +573,7 @@ class RewardsOrchestrator:
         quit_done.wait(timeout=0.6)
 
         try:
-            cleanup_driver_process(drv)
+            self._cleanup_driver(drv, skip_quit=True)
         except Exception:
             pass
 
@@ -578,28 +637,51 @@ class RewardsOrchestrator:
 
     def shutdown(self, timeout: float = 8.0) -> bool:
         """
-        Gracefully stop any active run, wait for the worker thread to unwind,
-        and forcefully reap any hung WebDriver/Edge process if timeout elapses.
+        Gracefully stop any active run, immediately abort active drivers so hung Selenium
+        calls unblock right away, wait for the worker thread to unwind, and forcefully reap
+        any surviving WebDriver/Edge processes.
         """
-        was_running = self._is_running
+        with self._state_lock:
+            was_running = self._is_running
+            worker = self._active_thread
+            prof_dir = self._active_profile_dir
+            has_driver = self._active_driver is not None
+
         self._stop_event.set()
         if was_running:
             logger.info("正在等待自动化任务安全退出并释放浏览器资源...", "system")
 
-        with self._state_lock:
-            worker = self._active_thread
+        worker_alive = worker is not None and worker is not threading.current_thread() and worker.is_alive()
+        if worker_alive and (was_running or has_driver):
+            should_spawn = False
+            with self._abort_lock:
+                if not self._abort_in_progress:
+                    self._abort_in_progress = True
+                    should_spawn = True
+            if should_spawn:
+                threading.Thread(
+                    target=self._abort_active_browser,
+                    name="OrchestratorShutdownAbort",
+                    daemon=True,
+                ).start()
 
-        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+        if worker_alive:
             worker.join(timeout=max(0.5, float(timeout)))
 
         drv = self._take_active_driver()
         if drv is not None:
             try:
-                cleanup_driver_process(drv)
+                self._cleanup_driver(drv, skip_quit=True)
             except Exception:
                 pass
             if worker is not None and worker is not threading.current_thread() and worker.is_alive():
                 worker.join(timeout=1.5)
+
+        if (was_running or drv is not None) and prof_dir is not None and not is_profile_logging_in(prof_dir):
+            try:
+                release_profile_locks(prof_dir)
+            except Exception:
+                pass
 
         return not self._is_running
 
@@ -615,10 +697,8 @@ class RewardsOrchestrator:
         headless: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Fetch real-time account status snapshot.
-        Uses API-first zero-browser inspection (ApiRewardsInspector) when enabled,
-        falling back to Edge only if cookies/tokens are missing or expired and immediately
-        exporting fresh CDP cookies on login.
+        Fetch real-time account status snapshot strictly in headless Edge mode
+        (never pops up a browser window) and release all browser/driver resources on exit.
         """
         if not self._run_lock.acquire(blocking=False):
             logger.warn("已有任务正在运行，请稍后再试。", "system")
@@ -646,67 +726,26 @@ class RewardsOrchestrator:
 
         self._set_active_run(threading.current_thread(), acc_id, prof_dir)
         p_lock = ProfileLock(prof_dir)
+        lock_acquired = False
+        browser_attempted = False
         driver = None
         try:
             if not p_lock.acquire():
                 logger.warn(f"账号 {acc_id} 配置文件正被占用。", "system")
                 return None
+            lock_acquired = True
 
             b_cfg = cfg.get("browser") or {}
-            api_first = bool(b_cfg.get("api_first_inspect", True))
-
-            # 1. API-first zero-browser fast path
-            if api_first and not self._stop_event.is_set():
-                logger.set_progress(
-                    True,
-                    "inspect",
-                    20,
-                    f"正在通过轻量化 API 实时检测 {account.get('email', acc_id)} 状态...",
-                    acc_id,
-                )
-                try:
-                    api_inspector = ApiRewardsInspector(account)
-                    snap = api_inspector.fetch_full_snapshot(save_cache=True, stop_event=self._stop_event)
-                except Exception as e:
-                    if self._stop_event.is_set():
-                        logger.warn("用户已手动停止实时检测。", "system")
-                        return None
-                    logger.warn(f"API 零浏览器检测异常，将回退至 Edge: {e}", "inspector")
-                    snap = None
-
-                if self._stop_event.is_set():
-                    logger.warn("用户已手动停止实时检测。", "system")
-                    return None
-
-                if snap is not None:
-                    _save_account_status(acc_id, snap, gained=None)
-                    edge_txt = (
-                        f"{snap.edge_browse.current_min}/{snap.edge_browse.target_min} 分钟"
-                        if snap.edge_browse.available
-                        else "无此项"
-                    )
-                    logger.success(
-                        f"实时检测完成 (API 零浏览器) | 总积分: {snap.total_points} | "
-                        f"搜索: {snap.search.current}/{snap.search.max_points} | "
-                        f"日常: {snap.earn_daily_points_current}/{snap.earn_daily_points_max} | "
-                        f"移动签到: {snap.mobile_checkin.current}/{snap.mobile_checkin.target} | "
-                        f"Edge: {edge_txt}",
-                        "inspector",
-                    )
-                    return snap.to_dict()
-
-                logger.info(
-                    "API Cookie 未就绪或已过期，正在回退至 Edge 浏览器检测并自动同步 Cookie...",
-                    "inspector",
-                )
+            s_cfg = cfg.get("schedule") or {}
+            max_daily_attempts = _safe_max_daily_attempts(s_cfg)
 
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止实时检测。", "system")
                 return None
 
-            # 2. Browser fallback path
-            logger.set_progress(True, "inspect", 30, f"正在通过 Edge 实时检测 {account.get('email', acc_id)} 状态...", acc_id)
+            logger.set_progress(True, "inspect", 30, f"正在通过无头 Edge 实时检测 {account.get('email', acc_id)} 状态...", acc_id)
             mode = _resolve_inspect_browser_mode(b_cfg, headless)
+            browser_attempted = True
             driver = create_driver(
                 prof_dir,
                 mode=mode,
@@ -726,7 +765,7 @@ class RewardsOrchestrator:
                 logger.warn("当前账号尚未登录微软 Rewards，请点击“登录账号”完成登录。", "auth")
                 return None
 
-            # Immediately capture fresh CDP cookies for subsequent zero-browser API inspections
+            # Capture fresh CDP cookies for DAPI/session helpers
             save_web_cookies_from_driver(driver, account, stop_event=self._stop_event)
 
             if self._stop_event.is_set():
@@ -740,7 +779,14 @@ class RewardsOrchestrator:
                 return None
 
             save_web_cookies_from_driver(driver, account, stop_event=self._stop_event)
-            _save_account_status(acc_id, snap, gained=None)
+            _save_account_status(
+                acc_id,
+                snap,
+                gained=None,
+                increment_attempt=False,
+                update_last_attempt=False,
+                max_daily_attempts=max_daily_attempts,
+            )
             edge_txt = (
                 f"{snap.edge_browse.current_min}/{snap.edge_browse.target_min} 分钟"
                 if snap.edge_browse.available
@@ -763,7 +809,9 @@ class RewardsOrchestrator:
         finally:
             remaining_driver = self._take_active_driver(driver)
             if remaining_driver is not None:
-                cleanup_driver_process(remaining_driver)
+                self._cleanup_driver(remaining_driver)
+            if lock_acquired and browser_attempted and not is_profile_logging_in(prof_dir):
+                release_profile_locks(prof_dir)
             p_lock.release()
             self._set_active_run(None, None, None)
             self._is_running = False
@@ -775,6 +823,7 @@ class RewardsOrchestrator:
                 acc_id,
             )
             self._run_lock.release()
+            gc.collect()
 
     def login_account(self, account_id: Optional[str] = None) -> bool:
         """
@@ -798,7 +847,7 @@ class RewardsOrchestrator:
             )
             return True
 
-        # Never terminate an active automation run holding ProfileLock for this profile
+        # Hold ProfileLock across profile cleanup, Edge launch, and sentinel write to eliminate TOCTOU races
         probe_lock = ProfileLock(prof_dir)
         if not probe_lock.acquire():
             logger.warn(
@@ -806,66 +855,69 @@ class RewardsOrchestrator:
                 "auth",
             )
             return False
-        probe_lock.release()
 
-        release_profile_locks(prof_dir)
+        try:
+            release_profile_locks(prof_dir)
 
-        if sys.platform == "win32":
-            edge_candidates = [
-                os.path.join(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), r"Microsoft\Edge\Application\msedge.exe"),
-                os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), r"Microsoft\Edge\Application\msedge.exe"),
-                os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Microsoft\Edge\Application\msedge.exe"),
-            ]
-            edge_exe = next((p for p in edge_candidates if os.path.exists(p)), None)
-            if not edge_exe:
-                logger.error("未在本机找到 Microsoft Edge 安装路径。", "auth")
-                return False
+            if sys.platform == "win32":
+                edge_candidates = [
+                    os.path.join(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), r"Microsoft\Edge\Application\msedge.exe"),
+                    os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), r"Microsoft\Edge\Application\msedge.exe"),
+                    os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Microsoft\Edge\Application\msedge.exe"),
+                ]
+                edge_exe = next((p for p in edge_candidates if os.path.exists(p)), None)
+                if not edge_exe:
+                    logger.error("未在本机找到 Microsoft Edge 安装路径。", "auth")
+                    return False
 
-            with self._login_lock:
-                self._login_sessions[acc_id] = (prof_dir.resolve(), time.time())
-
-            DETACHED_PROCESS = 0x00000008
-            CREATE_NEW_PROCESS_GROUP = 0x00000200
-            try:
-                proc = subprocess.Popen(
-                    [
-                        edge_exe,
-                        f"--user-data-dir={prof_dir.resolve()}",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "edge://settings/profiles",
-                        "https://rewards.bing.com/dashboard",
-                    ],
-                    creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-                    close_fds=True,
-                )
-            except Exception as e:
                 with self._login_lock:
-                    self._login_sessions.pop(acc_id, None)
-                _remove_login_sentinel(prof_dir)
-                logger.error(f"启动 Edge 登录窗口失败: {e}", "auth")
-                return False
+                    self._login_sessions[acc_id] = (prof_dir.resolve(), time.time())
 
-            _write_login_sentinel(prof_dir, proc.pid, acc_id)
-            logger.success(
-                f"已为【{account.get('name') or account['id']}】打开独立 Edge 登录窗口（不会自动关闭）：\n"
-                "  1) 若自动登录了系统默认账号，请先在第一个标签页 (edge://settings/profiles) 点击注销；\n"
-                f"  2) 在第二个标签页登录 {account.get('email') or '目标微软账号'}；\n"
-                "  3) 登录完成后请自行手动关闭该 Edge 窗口，回到本软件点击「实时检测状态」即可。",
-                "auth",
-            )
+                DETACHED_PROCESS = 0x00000008
+                CREATE_NEW_PROCESS_GROUP = 0x00000200
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            edge_exe,
+                            f"--user-data-dir={prof_dir.resolve()}",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                            "edge://settings/profiles",
+                            "https://rewards.bing.com/dashboard",
+                        ],
+                        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                        close_fds=True,
+                    )
+                except Exception as e:
+                    with self._login_lock:
+                        self._login_sessions.pop(acc_id, None)
+                    _remove_login_sentinel(prof_dir)
+                    logger.error(f"启动 Edge 登录窗口失败: {e}", "auth")
+                    return False
+
+                _write_login_sentinel(prof_dir, proc.pid, acc_id)
+                logger.success(
+                    f"已为【{account.get('name') or account['id']}】打开独立 Edge 登录窗口（不会自动关闭）：\n"
+                    "  1) 若自动登录了系统默认账号，请先在第一个标签页 (edge://settings/profiles) 点击注销；\n"
+                    f"  2) 在第二个标签页登录 {account.get('email') or '目标微软账号'}；\n"
+                    "  3) 登录完成后请自行手动关闭该 Edge 窗口，回到本软件点击「实时检测状态」即可。",
+                    "auth",
+                )
+                return True
+
+            # Non-Windows fallback using Selenium visible mode
+            driver = create_driver(prof_dir, mode="visible", engine="edge")
+            driver.get("https://rewards.bing.com/dashboard")
             return True
-
-        # Non-Windows fallback using Selenium visible mode
-        driver = create_driver(prof_dir, mode="visible", engine="edge")
-        driver.get("https://rewards.bing.com/dashboard")
-        return True
+        finally:
+            probe_lock.release()
 
     def run_pipeline(
         self,
         account_id: Optional[str] = None,
         modules: Optional[List[str]] = None,
         silent: bool = False,
+        force: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Execute automated tasks (full suite or selected modules) with:
@@ -875,14 +927,17 @@ class RewardsOrchestrator:
         - Fresh CDP cookie export before browser close & full process cleanup
         """
         if not self._run_lock.acquire(blocking=False):
+            self._last_run_skipped = True
             logger.warn("已有自动化任务在运行中，本次启动已跳过。", "system")
             return None
 
         self.clear_stop()
+        self._last_run_skipped = False
         self._is_running = True
         cfg = load_config()
         account = get_account_by_id(cfg, account_id)
         if not account:
+            self._last_run_skipped = True
             self._is_running = False
             self._run_lock.release()
             return None
@@ -890,6 +945,7 @@ class RewardsOrchestrator:
         acc_id = account["id"]
         prof_dir = resolve_profile_dir(account)
         if self.is_account_logging_in(acc_id, profile_dir=prof_dir):
+            self._last_run_skipped = True
             logger.warn(
                 f"账号【{account.get('name') or acc_id}】正在手动登录中，已保护 Edge 窗口不被自动关闭；请在完成账号切换并手动关闭 Edge 后重试。",
                 "auth",
@@ -900,25 +956,55 @@ class RewardsOrchestrator:
 
         self._set_active_run(threading.current_thread(), acc_id, prof_dir)
         p_lock = ProfileLock(prof_dir)
+        lock_acquired = False
+        browser_attempted = False
         driver = None
         start_points: Optional[int] = None
         end_snapshot: Optional[DailySnapshot] = None
         extra_flags: Dict[str, Any] = {}
+        max_daily_attempts = 2
+        run_start_date = date.today().isoformat()
+        explicit_single = bool(modules)
 
         try:
             if not p_lock.acquire():
+                self._last_run_skipped = True
                 logger.warn("账号浏览器配置文件正在被另一个进程使用，本次跳过。", "system")
                 return None
+            lock_acquired = True
 
             t_cfg = cfg.get("tasks") or {}
             b_cfg = cfg.get("browser") or {}
-            explicit_single = bool(modules)
-            today_str = date.today().isoformat()
+            s_cfg = cfg.get("schedule") or {}
+            today_str = run_start_date
             prev_status = load_account_status(acc_id)
             cached_snap = load_cached_snapshot(acc_id)
             cached_is_today = bool(
                 isinstance(cached_snap, dict) and str(cached_snap.get("timestamp") or "").startswith(today_str)
             )
+            cached_edge_done = bool(
+                cached_is_today and ((cached_snap or {}).get("edge_browse") or {}).get("completed")
+            )
+
+            # Defense-in-depth daily retry cap: max 1 initial run + 1 retry (2 total) per day on scheduled runs
+            max_daily_attempts = _safe_max_daily_attempts(s_cfg)
+            if (
+                silent
+                and not force
+                and not explicit_single
+                and prev_status.get("date") == today_str
+                and not bool(prev_status.get("completed"))
+                and int(prev_status.get("daily_attempts", 0) or 0) >= max_daily_attempts
+            ):
+                self._last_run_skipped = True
+                logger.info(
+                    f"账号 【{account.get('email', acc_id)}】 今日已执行 {prev_status.get('daily_attempts')}/{max_daily_attempts} 次（含 1 次补跑）仍未全部完成，当天已禁止自动再跑。",
+                    "scheduler",
+                )
+                return None
+
+            def _should_record_attempt() -> bool:
+                return (not explicit_single) and (date.today().isoformat() == run_start_date)
 
             if modules:
                 run_set: Set[str] = {m for m in modules if m}
@@ -969,7 +1055,14 @@ class RewardsOrchestrator:
 
                     if self._stop_event.is_set():
                         logger.warn("用户已手动停止任务。", "system")
-                        _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                        _save_account_status(
+                            acc_id,
+                            None,
+                            gained=None,
+                            extra_flags=extra_flags,
+                            update_last_attempt=False,
+                            max_daily_attempts=max_daily_attempts,
+                        )
                         return None
 
                     logger.set_progress(True, "mobile_checkin", 10, "正在执行移动应用每日签到 (零浏览器 DAPI)...", acc_id)
@@ -1001,7 +1094,14 @@ class RewardsOrchestrator:
                         if not desktop_modules:
                             if self._stop_event.is_set():
                                 logger.warn("已停止移动签到任务，跳过核验快照。", "mobile")
-                                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                                _save_account_status(
+                                    acc_id,
+                                    None,
+                                    gained=None,
+                                    extra_flags=extra_flags,
+                                    update_last_attempt=False,
+                                    max_daily_attempts=max_daily_attempts,
+                                )
                                 return None
 
                             logger.set_progress(True, "verify", 90, "正在通过轻量化 API 同步移动签到结果...", acc_id)
@@ -1015,19 +1115,30 @@ class RewardsOrchestrator:
 
                             if self._stop_event.is_set():
                                 logger.warn("已停止移动签到任务，保留当日状态。", "mobile")
-                                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                                _save_account_status(
+                                    acc_id,
+                                    None,
+                                    gained=None,
+                                    extra_flags=extra_flags,
+                                    update_last_attempt=False,
+                                    max_daily_attempts=max_daily_attempts,
+                                )
                                 return None
 
                             gained_opt: Optional[int] = None
                             if end_snapshot is not None and pre_phase0_points is not None:
                                 gained_opt = max(0, end_snapshot.total_points - pre_phase0_points)
 
+                            record_attempt = _should_record_attempt()
                             _save_account_status(
                                 acc_id,
                                 end_snapshot,
                                 gained=gained_opt,
                                 error=mob_res.get("error"),
                                 extra_flags=extra_flags,
+                                increment_attempt=record_attempt,
+                                update_last_attempt=record_attempt,
+                                max_daily_attempts=max_daily_attempts,
                             )
                             if end_snapshot is not None:
                                 return end_snapshot.to_dict()
@@ -1042,18 +1153,37 @@ class RewardsOrchestrator:
                             )
                             if self._interruptible_sleep(gap_sec):
                                 logger.warn("用户已手动停止任务，取消启动桌面浏览器。", "system")
-                                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                                _save_account_status(
+                                    acc_id,
+                                    None,
+                                    gained=None,
+                                    extra_flags=extra_flags,
+                                    update_last_attempt=False,
+                                    max_daily_attempts=max_daily_attempts,
+                                )
                                 return None
 
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
 
             # ---------------------------------------------------------------
             # Phase 1 & 2: Single Consistent Browser Session (NO mode flipping)
             # ---------------------------------------------------------------
-            session_mode = _resolve_pipeline_browser_mode(b_cfg, silent=silent, run_set=run_set)
+            session_mode = _resolve_pipeline_browser_mode(
+                b_cfg,
+                silent=silent,
+                run_set=run_set,
+                edge_already_done=cached_edge_done,
+            )
             logger.set_progress(
                 True,
                 "boot",
@@ -1061,6 +1191,7 @@ class RewardsOrchestrator:
                 f"正在启动浏览器 ({session_mode}, {account.get('email', acc_id)})...",
                 acc_id,
             )
+            browser_attempted = True
             driver = create_driver(
                 prof_dir,
                 mode=session_mode,
@@ -1070,7 +1201,14 @@ class RewardsOrchestrator:
             self._set_active_driver(driver)
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务，正在关闭浏览器。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
 
             inspector = RewardsInspector(driver, account, stop_event=self._stop_event)
@@ -1078,7 +1216,14 @@ class RewardsOrchestrator:
             if not inspector.is_logged_in(navigate=True):
                 if self._stop_event.is_set():
                     logger.warn("用户已手动停止任务。", "system")
-                    _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                    _save_account_status(
+                        acc_id,
+                        None,
+                        gained=None,
+                        extra_flags=extra_flags,
+                        update_last_attempt=False,
+                        max_daily_attempts=max_daily_attempts,
+                    )
                     return None
                 if silent or session_mode != "visible":
                     msg = (
@@ -1086,16 +1231,41 @@ class RewardsOrchestrator:
                         f"{'静默' if silent else session_mode}模式无法交互登录，请先点击“登录账号”完成登录。"
                     )
                     logger.error(msg, "auth")
-                    _save_account_status(acc_id, None, gained=None, error=msg, extra_flags=extra_flags)
+                    record_attempt = _should_record_attempt()
+                    _save_account_status(
+                        acc_id,
+                        None,
+                        gained=None,
+                        error=msg,
+                        extra_flags=extra_flags,
+                        increment_attempt=record_attempt,
+                        update_last_attempt=record_attempt,
+                        max_daily_attempts=max_daily_attempts,
+                    )
                     return None
 
                 logger.info("检测到尚未登录，请在打开的可见浏览器窗口中登录微软账号...", "auth")
                 if not inspector.wait_for_interactive_login(timeout_sec=240, stop_event=self._stop_event):
                     if self._stop_event.is_set():
                         logger.warn("等待登录过程中收到停止指令，已安全退出。", "auth")
-                        _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                        _save_account_status(
+                            acc_id,
+                            None,
+                            gained=None,
+                            extra_flags=extra_flags,
+                            update_last_attempt=False,
+                            max_daily_attempts=max_daily_attempts,
+                        )
                     else:
-                        _save_account_status(acc_id, None, gained=None, error="登录超时", extra_flags=extra_flags)
+                        _save_account_status(
+                            acc_id,
+                            None,
+                            gained=None,
+                            error="登录超时",
+                            extra_flags=extra_flags,
+                            update_last_attempt=False,
+                            max_daily_attempts=max_daily_attempts,
+                        )
                     return None
 
             # Export fresh CDP cookies immediately after login check
@@ -1103,14 +1273,28 @@ class RewardsOrchestrator:
 
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
 
             logger.set_progress(True, "pre_scan", 22, "正在实时扫描任务起始状态...", acc_id)
             pre_snap = inspector.fetch_full_snapshot(save_cache=True)
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务，保留当日状态。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
             start_points = pre_phase0_points if pre_phase0_points is not None else pre_snap.total_points
             logger.info(
@@ -1322,7 +1506,14 @@ class RewardsOrchestrator:
             # Skip post-verify snapshot when stop_event is set
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务，跳过终态核验并保留当日状态。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
 
             # Final Truthful Post-Verification Snapshot
@@ -1331,14 +1522,30 @@ class RewardsOrchestrator:
                 end_snapshot = inspector.fetch_full_snapshot(save_cache=True)
                 if self._stop_event.is_set():
                     logger.warn("用户已手动停止任务，保留当日状态。", "system")
-                    _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                    _save_account_status(
+                        acc_id,
+                        None,
+                        gained=None,
+                        extra_flags=extra_flags,
+                        update_last_attempt=False,
+                        max_daily_attempts=max_daily_attempts,
+                    )
                     return None
             else:
                 logger.set_progress(True, "verify", 96, "所有已开启模块均为最新完成状态，复用起始快照。", acc_id)
                 end_snapshot = pre_snap
 
             gained = max(0, end_snapshot.total_points - int(start_points or 0))
-            _save_account_status(acc_id, end_snapshot, gained=gained, extra_flags=extra_flags)
+            record_attempt = _should_record_attempt()
+            saved_status = _save_account_status(
+                acc_id,
+                end_snapshot,
+                gained=gained,
+                extra_flags=extra_flags,
+                increment_attempt=record_attempt,
+                update_last_attempt=record_attempt,
+                max_daily_attempts=max_daily_attempts,
+            )
 
             if end_snapshot.all_completed:
                 logger.success(
@@ -1346,9 +1553,15 @@ class RewardsOrchestrator:
                     "verify",
                 )
             else:
+                attempts_now = int(saved_status.get("daily_attempts", 0) or 0)
+                limit_note = (
+                    f" | 今日已达上限 ({attempts_now}/{max_daily_attempts})，当天不再自动补跑"
+                    if (not explicit_single and attempts_now >= max_daily_attempts)
+                    else ""
+                )
                 logger.warn(
                     f"本轮执行完毕，总积分: {end_snapshot.total_points} (+{gained}) | "
-                    f"未达标项: {', '.join(end_snapshot.missing_tasks)}",
+                    f"未达标项: {', '.join(end_snapshot.missing_tasks)}{limit_note}",
                     "verify",
                 )
 
@@ -1356,16 +1569,33 @@ class RewardsOrchestrator:
         except Exception as e:
             if self._stop_event.is_set():
                 logger.warn("用户已手动停止任务，浏览器已安全释放。", "system")
-                _save_account_status(acc_id, None, gained=None, extra_flags=extra_flags)
+                _save_account_status(
+                    acc_id,
+                    None,
+                    gained=None,
+                    extra_flags=extra_flags,
+                    update_last_attempt=False,
+                    max_daily_attempts=max_daily_attempts,
+                )
                 return None
             logger.error(f"执行流程异常: {e}", "system")
-            _save_account_status(acc_id, end_snapshot, gained=None, error=str(e), extra_flags=extra_flags)
+            record_attempt = (not explicit_single) and (date.today().isoformat() == run_start_date)
+            _save_account_status(
+                acc_id,
+                end_snapshot,
+                gained=None,
+                error=str(e),
+                extra_flags=extra_flags,
+                increment_attempt=record_attempt,
+                update_last_attempt=record_attempt,
+                max_daily_attempts=max_daily_attempts,
+            )
             return None
         finally:
             remaining_driver = self._take_active_driver(driver)
             if remaining_driver is not None:
-                cleanup_driver_process(remaining_driver)
-            if driver is not None and not is_profile_logging_in(prof_dir):
+                self._cleanup_driver(remaining_driver)
+            if lock_acquired and browser_attempted and not is_profile_logging_in(prof_dir):
                 release_profile_locks(prof_dir)
             p_lock.release()
             self._set_active_run(None, None, None)
@@ -1379,6 +1609,7 @@ class RewardsOrchestrator:
                 acc_id,
             )
             self._run_lock.release()
+            gc.collect()
 
 
 orchestrator = RewardsOrchestrator()

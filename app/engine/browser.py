@@ -8,12 +8,14 @@ on-screen background-window Z-order placement, and human-like interaction utilit
 from __future__ import annotations
 
 import ctypes
+import gc
 import hashlib
 import os
 import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
@@ -143,9 +145,23 @@ def is_profile_browser_running(profile_dir: Path) -> bool:
 def release_profile_locks(profile_dir: Path):
     """
     Only terminate orphaned automation processes whose --user-data-dir exactly
-    matches this profile_dir. Never touch other accounts or the user's normal Edge windows.
+    matches this profile_dir (plus their recursive child processes such as
+    crashpad-handler / renderers). Never touch other accounts or the user's normal Edge windows.
     """
-    procs = list(_matching_profile_procs(profile_dir))
+    matched_roots = list(_matching_profile_procs(profile_dir))
+    procs_by_pid = {}
+    for proc in matched_roots:
+        try:
+            procs_by_pid[proc.pid] = proc
+            for child in proc.children(recursive=True):
+                try:
+                    procs_by_pid[child.pid] = child
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    procs = list(procs_by_pid.values())
     for proc in procs:
         try:
             proc.terminate()
@@ -161,28 +177,31 @@ def release_profile_locks(profile_dir: Path):
 
     for lock_name in ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"]:
         lf = profile_dir / lock_name
-        if lf.exists():
+        if lf.exists() or lf.is_symlink():
             try:
                 lf.unlink(missing_ok=True)
             except Exception:
                 pass
 
 
-def cleanup_driver_process(driver) -> None:
+def cleanup_driver_process(
+    driver,
+    quit_timeout: float = 2.5,
+    skip_quit: bool = False,
+) -> None:
     """
-    Safely quit WebDriver and ensure its msedgedriver/chromedriver service process
-    and any leftover child driver processes do not leak.
+    Safely quit WebDriver (bounded by `quit_timeout` so a hung msedgedriver never
+    blocks for Selenium's 120s HTTP read timeout) and ensure its msedgedriver/chromedriver
+    service process and any leftover child processes do not leak.
     """
     if driver is None:
         return
 
-    svc_pid = None
     tracked_procs: List[psutil.Process] = []
     try:
         svc_proc = getattr(getattr(driver, "service", None), "process", None)
         if svc_proc and getattr(svc_proc, "pid", None):
-            svc_pid = svc_proc.pid
-            parent = psutil.Process(svc_pid)
+            parent = psutil.Process(svc_proc.pid)
             tracked_procs.append(parent)
             try:
                 tracked_procs.extend(parent.children(recursive=True))
@@ -193,10 +212,27 @@ def cleanup_driver_process(driver) -> None:
     except Exception:
         pass
 
-    try:
-        driver.quit()
-    except Exception:
-        pass
+    if not skip_quit:
+        timeout = max(0.0, float(quit_timeout))
+        if timeout <= 0.0:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        else:
+            quit_done = threading.Event()
+
+            def _do_quit():
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                finally:
+                    quit_done.set()
+
+            t = threading.Thread(target=_do_quit, name="DriverQuitCleanup", daemon=True)
+            t.start()
+            quit_done.wait(timeout=timeout)
 
     # Clean up any surviving driver service process (msedgedriver.exe / chromedriver.exe)
     still_alive: List[psutil.Process] = []
@@ -218,6 +254,8 @@ def cleanup_driver_process(driver) -> None:
                     pass
         except Exception:
             pass
+
+    gc.collect()
 
 
 def send_browser_to_background(driver, browser_name: str = "msedge"):
@@ -351,8 +389,14 @@ def create_driver(
     Rely cleanly on --disable-blink-features=AutomationControlled without detectable
     own-property JS overrides on navigator.webdriver or document.hidden.
     """
+    if stop_event and stop_event.is_set():
+        raise RuntimeError("浏览器启动已响应停止信号而取消")
+
     profile_dir.mkdir(parents=True, exist_ok=True)
     release_profile_locks(profile_dir)
+
+    if stop_event and stop_event.is_set():
+        raise RuntimeError("浏览器启动已响应停止信号而取消")
 
     chosen = (engine or "edge").lower()
     if chosen == "auto":
@@ -363,6 +407,11 @@ def create_driver(
         if sys.platform == "win32":
             svc.creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         return svc
+
+    def _abort_if_stopped():
+        if stop_event and stop_event.is_set():
+            release_profile_locks(profile_dir)
+            raise RuntimeError("浏览器启动已响应停止信号而取消")
 
     driver = None
     effective_mode = mode
@@ -375,14 +424,18 @@ def create_driver(
                 service=build_service(is_chrome=True),
             )
         except Exception as chrome_err:
+            _abort_if_stopped()
             if mode != "headless":
                 logger.warn(f"Chrome 窗口模式启动失败 ({chrome_err})，回退至无头模式...", "browser")
+                release_profile_locks(profile_dir)
+                _abort_if_stopped()
                 effective_mode = "headless"
                 driver = webdriver.Chrome(
                     options=build_browser_options(profile_dir, mode="headless", is_chrome=True),
                     service=build_service(is_chrome=True),
                 )
             else:
+                release_profile_locks(profile_dir)
                 raise
     else:
         try:
@@ -392,8 +445,11 @@ def create_driver(
                 service=build_service(is_chrome=False),
             )
         except Exception as edge_err:
+            _abort_if_stopped()
             if mode != "headless":
                 logger.warn(f"Edge ({mode}) 创建窗口失败 ({edge_err})，尝试回退至 Edge 无头模式...", "browser")
+                release_profile_locks(profile_dir)
+                _abort_if_stopped()
                 try:
                     effective_mode = "headless"
                     driver = webdriver.Edge(
@@ -401,7 +457,10 @@ def create_driver(
                         service=build_service(is_chrome=False),
                     )
                 except Exception as edge_hl_err:
+                    _abort_if_stopped()
                     logger.warn(f"Edge 无头模式亦失败 ({edge_hl_err})，尝试回退至原生 Chrome...", "browser")
+                    release_profile_locks(profile_dir)
+                    _abort_if_stopped()
                     effective_mode = mode
                     driver = webdriver.Chrome(
                         options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
@@ -409,10 +468,17 @@ def create_driver(
                     )
             else:
                 logger.warn(f"Edge 启动失败 ({edge_err})，尝试回退至原生 Chrome...", "browser")
+                release_profile_locks(profile_dir)
+                _abort_if_stopped()
                 driver = webdriver.Chrome(
                     options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
                     service=build_service(is_chrome=True),
                 )
+
+    try:
+        driver._mar_mode = effective_mode
+    except Exception:
+        pass
 
     try:
         driver.set_page_load_timeout(45)
@@ -420,7 +486,9 @@ def create_driver(
         pass
 
     if effective_mode == "background_window":
-        if not interruptible_sleep(random.uniform(0.6, 1.0), stop_event):
+        if not interruptible_sleep(0.15, stop_event):
+            send_browser_to_background(driver)
+        if not interruptible_sleep(0.35, stop_event):
             send_browser_to_background(driver)
 
     return driver

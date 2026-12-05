@@ -46,13 +46,35 @@ def main():
         f"{ROOT / 'app' / 'ui' / 'web'};app/ui/web",
         "--add-data",
         f"{icon_path};app/ui/assets",
-        "--collect-all",
-        "selenium",
     ]
+
+    # Collect selenium Python submodules + Windows-only selenium-manager and JS helpers
+    # (avoids bundling ~10+ MB of non-Windows Linux/macOS selenium-manager binaries).
+    selenium_spec = importlib.util.find_spec("selenium")
+    if selenium_spec is not None and selenium_spec.submodule_search_locations:
+        sel_root = Path(next(iter(selenium_spec.submodule_search_locations))).resolve()
+        cmd.extend(["--collect-submodules", "selenium"])
+        win_mgr = sel_root / "webdriver" / "common" / "windows" / "selenium-manager.exe"
+        if win_mgr.exists():
+            cmd.extend(["--add-binary", f"{win_mgr};selenium/webdriver/common/windows"])
+        for js_dir in (sel_root / "webdriver" / "remote", sel_root / "webdriver" / "common"):
+            if js_dir.exists():
+                rel_dest = f"selenium/{js_dir.relative_to(sel_root).as_posix()}"
+                for js_file in sorted(js_dir.glob("*.js")):
+                    cmd.extend(["--add-data", f"{js_file};{rel_dest}"])
+    else:
+        cmd.extend(["--collect-all", "selenium"])
 
     if importlib.util.find_spec("curl_cffi") is not None:
         cmd.extend(["--collect-all", "curl_cffi"])
         cmd.extend(["--hidden-import", "curl_cffi", "--hidden-import", "curl_cffi.requests"])
+    else:
+        print(
+            "[WARNING] curl_cffi is not installed in the current Python environment; "
+            "the built .exe will fall back to requests.Session (without Chrome TLS impersonation). "
+            "Install curl_cffi (`pip install curl_cffi`) before release builds.",
+            file=sys.stderr,
+        )
 
     hidden_imports = [
         "selenium",
@@ -66,7 +88,6 @@ def main():
         "certifi",
         "cffi",
         "psutil",
-        "cryptography",
         "webview",
         "clr_loader",
         "pythonnet",

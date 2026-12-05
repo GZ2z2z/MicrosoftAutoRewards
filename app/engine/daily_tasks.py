@@ -11,6 +11,7 @@ import time
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from selenium.common.exceptions import InvalidSessionIdException
 from selenium.webdriver.common.by import By
 
 from app.engine.browser import human_sleep, native_click, simulate_scroll, wait_for_document_ready
@@ -44,7 +45,58 @@ def _coerce_cards(raw_cards: Any, default_category: str, is_punchcard: bool = Fa
     return out
 
 
-def _get_getuserinfo_in_browser(driver) -> Optional[Dict[str, Any]]:
+def _is_fatal_driver_error(exc: Exception) -> bool:
+    if isinstance(exc, InvalidSessionIdException):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "invalid session id",
+            "disconnected: not connected to devtools",
+            "chrome not reachable",
+            "max retries exceeded",
+            "connection refused",
+            "forcibly closed",
+        )
+    )
+
+
+def _call_parse_dashboard(inspector: RewardsInspector, stop_event=None, force_reload: bool = False) -> Dict[str, Any]:
+    try:
+        return inspector._parse_dashboard(stop_event=stop_event, force_reload=force_reload)
+    except TypeError:
+        try:
+            return inspector._parse_dashboard(stop_event=stop_event)
+        except TypeError:
+            return inspector._parse_dashboard()
+
+
+def _call_parse_earn(
+    inspector: RewardsInspector,
+    include_search_breakdown: bool = False,
+    stop_event=None,
+    force_reload: bool = False,
+) -> Dict[str, Any]:
+    try:
+        return inspector._parse_earn_page(
+            include_search_breakdown=include_search_breakdown,
+            stop_event=stop_event,
+            force_reload=force_reload,
+        )
+    except TypeError:
+        try:
+            return inspector._parse_earn_page(
+                include_search_breakdown=include_search_breakdown,
+                stop_event=stop_event,
+            )
+        except TypeError:
+            return inspector._parse_earn_page(include_search_breakdown=include_search_breakdown)
+
+
+def _get_getuserinfo_in_browser(driver, stop_event=None) -> Optional[Dict[str, Any]]:
+    if stop_event and stop_event.is_set():
+        return None
     try:
         if "rewards.bing.com" not in (driver.current_url or "").lower():
             return None
@@ -53,7 +105,7 @@ def _get_getuserinfo_in_browser(driver) -> Optional[Dict[str, Any]]:
     try:
         from app.engine.rewards_api import fetch_getuserinfo_in_browser  # type: ignore
 
-        data = fetch_getuserinfo_in_browser(driver)
+        data = fetch_getuserinfo_in_browser(driver, stop_event=stop_event)
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -89,11 +141,18 @@ def _extract_api_promos(data: Optional[Dict[str, Any]], category: str) -> Option
         ds_map = dashboard.get("dailySetPromotions")
         if not isinstance(ds_map, dict) or not ds_map:
             return None
+        try:
+            from app.engine.rewards_api import _pick_today_daily_set  # type: ignore
+
+            picked = _pick_today_daily_set(ds_map)
+            if isinstance(picked, list) and picked:
+                return [p for p in picked if isinstance(p, dict)]
+        except Exception:
+            pass
         today_key = date.today().strftime("%m/%d/%Y")
         promos = ds_map.get(today_key)
         if isinstance(promos, list) and promos:
             return [p for p in promos if isinstance(p, dict)]
-        # Fallback to matching date without leading zeros or first key if today formatted differently
         today_alt = f"{date.today().month}/{date.today().day}/{date.today().year}"
         promos = ds_map.get(today_alt)
         if isinstance(promos, list) and promos:
@@ -107,12 +166,12 @@ def _extract_api_promos(data: Optional[Dict[str, Any]], category: str) -> Option
     return None
 
 
-def _verify_card_completed_via_api(driver, card: CardTask, category: str) -> Optional[bool]:
+def _verify_card_completed_via_api(driver, card: CardTask, category: str, stop_event=None) -> Optional[bool]:
     """
     Query /api/getuserinfo?type=1 inside the active rewards.bing.com tab to verify whether
     `card` has transitioned to complete=True. Returns True/False if matched, else None.
     """
-    raw = _get_getuserinfo_in_browser(driver)
+    raw = _get_getuserinfo_in_browser(driver, stop_event=stop_event)
     promos = _extract_api_promos(raw, category)
     if not promos:
         return None
@@ -132,6 +191,9 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
         return False
 
     logger.info(f"正在执行任务: 【{card.title}】 (+{card.points} 分)", "daily")
+    initial_window = None
+    initial_windows: set = set()
+    new_windows: set = set()
     try:
         initial_window = driver.current_window_handle
         initial_windows = set(driver.window_handles)
@@ -139,24 +201,29 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
         # Scroll target card into view and click natively (ActionChains / element.click; JS click last resort)
         clicked = False
         try:
-            links = driver.find_elements(By.CSS_SELECTOR, "a[href]")
             target_el = None
             card_url_tail = card.url.replace("https://rewards.bing.com", "") if card.url else ""
-            for el in links:
-                if stop_event and stop_event.is_set():
-                    return False
-                try:
-                    if not el.is_displayed():
+            for selector in ("a[href]", "button, [role='link'], [role='button']"):
+                links = driver.find_elements(By.CSS_SELECTOR, selector)
+                for el in links:
+                    if stop_event and stop_event.is_set():
+                        return False
+                    try:
+                        if not el.is_displayed():
+                            continue
+                        if selector != "a[href]" and el.get_attribute("aria-expanded") is not None:
+                            continue
+                        txt = (el.text or "").strip()
+                        href = (el.get_attribute("href") or "").strip()
+                        if (card.title and card.title != "每日活动" and card.title in txt) or (
+                            card.url and href and (href == card.url or (card_url_tail and href.endswith(card_url_tail)))
+                        ):
+                            target_el = el
+                            break
+                    except Exception:
                         continue
-                    txt = (el.text or "").strip()
-                    href = (el.get_attribute("href") or "").strip()
-                    if (card.title and card.title != "每日活动" and card.title in txt) or (
-                        card.url and href and (href == card.url or (card_url_tail and href.endswith(card_url_tail)))
-                    ):
-                        target_el = el
-                        break
-                except Exception:
-                    continue
+                if target_el is not None:
+                    break
             if target_el is not None:
                 clicked = native_click(driver, target_el, pause_range=(0.35, 0.75), js_fallback=True, stop_event=stop_event)
         except Exception:
@@ -207,19 +274,6 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
         if stop_event and stop_event.is_set():
             return False
 
-        # Close any extra tabs opened during execution and return to initial window
-        for h in list(driver.window_handles):
-            if h not in initial_windows:
-                try:
-                    driver.switch_to.window(h)
-                    driver.close()
-                except Exception:
-                    pass
-        try:
-            driver.switch_to.window(initial_window)
-        except Exception:
-            if driver.window_handles:
-                driver.switch_to.window(driver.window_handles[0])
         if not new_windows:
             driver.get(return_url)
             wait_for_document_ready(driver, 15, stop_event=stop_event)
@@ -232,6 +286,26 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
             logger.info("任务卡片执行已响应停止信号，安全中止。", "daily")
             return False
         raise
+    finally:
+        # Always close any extra tabs opened during execution and restore initial_window
+        # (skip WebDriver calls if stop_event is already set so shutdown stays instantaneous)
+        if initial_windows and not (stop_event and stop_event.is_set()):
+            try:
+                for h in list(driver.window_handles):
+                    if h not in initial_windows:
+                        try:
+                            driver.switch_to.window(h)
+                            driver.close()
+                        except Exception:
+                            pass
+                if initial_window:
+                    try:
+                        driver.switch_to.window(initial_window)
+                    except Exception:
+                        if driver.window_handles:
+                            driver.switch_to.window(driver.window_handles[0])
+            except Exception:
+                pass
 
 
 def _scan_punchcard_subtasks(driver) -> List[Dict[str, Any]]:
@@ -333,18 +407,27 @@ def _execute_punchcard_subtask(driver, title: str, cta_href: str, punch_window: 
             new_ws = set(driver.window_handles) - before
 
         if new_ws:
-            driver.switch_to.window(list(new_ws)[0])
-            solve_page_activities(driver, stop_event=stop_event)
-            if stop_event and stop_event.is_set():
-                return
-            simulate_scroll(driver, steps=3, stop_event=stop_event)
-            if human_sleep(8.5, 11.5, stop_event):
-                return
             try:
-                driver.close()
-            except Exception:
-                pass
-            driver.switch_to.window(punch_window)
+                driver.switch_to.window(list(new_ws)[0])
+                solve_page_activities(driver, stop_event=stop_event)
+                if stop_event and stop_event.is_set():
+                    return
+                simulate_scroll(driver, steps=3, stop_event=stop_event)
+                if human_sleep(8.5, 11.5, stop_event):
+                    return
+            finally:
+                if not (stop_event and stop_event.is_set()):
+                    try:
+                        for h in list(driver.window_handles):
+                            if h not in before:
+                                try:
+                                    driver.switch_to.window(h)
+                                    driver.close()
+                                except Exception:
+                                    pass
+                        driver.switch_to.window(punch_window)
+                    except Exception:
+                        pass
         elif (driver.current_url or "") != before_url:
             solve_page_activities(driver, stop_event=stop_event)
             if stop_event and stop_event.is_set():
@@ -451,11 +534,16 @@ def run_daily_set(
             cards = _coerce_cards(pre_cards, "daily_set")
             used_pre_data = True
         elif pre_snap is not None and getattr(pre_snap, "daily_set_cards", None):
-            cards = _coerce_cards(pre_snap.daily_set_cards, "daily_set")
-            used_pre_data = True
+            snap_cards = _coerce_cards(pre_snap.daily_set_cards, "daily_set")
+            snap_target = int(getattr(pre_snap, "daily_set_target", 0) or 0)
+            snap_current = int(getattr(pre_snap, "daily_set_current", 0) or 0)
+            # Only reuse pre_snap when it captured all target cards (or all daily set tasks are already done)
+            if snap_target <= 0 or len(snap_cards) >= snap_target or snap_current >= snap_target:
+                cards = snap_cards
+                used_pre_data = True
 
         if not used_pre_data:
-            dash = inspector._parse_dashboard()
+            dash = _call_parse_dashboard(inspector, stop_event=stop_event, force_reload=False)
             cards = _coerce_cards(dash.get("dailySetCards") or [], "daily_set")
 
         if stop_event and stop_event.is_set():
@@ -481,58 +569,70 @@ def run_daily_set(
         for card in pending:
             if stop_event and stop_event.is_set():
                 break
-            if not _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event):
+            try:
+                if not _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event):
+                    if stop_event and stop_event.is_set():
+                        break
+                executed += 1
                 if stop_event and stop_event.is_set():
                     break
-            executed += 1
-            if stop_event and stop_event.is_set():
-                break
 
-            # Verify card status via in-browser getuserinfo API first; fall back to DOM reload
-            api_done = _verify_card_completed_via_api(driver, card, "daily_set")
-            if api_done is True:
-                logger.success(f"【{card.title}】API 核验已完成。", "daily")
-                continue
+                # Verify card status via in-browser getuserinfo API first; fall back to DOM reload
+                api_done = _verify_card_completed_via_api(driver, card, "daily_set", stop_event=stop_event)
+                if api_done is True:
+                    logger.success(f"【{card.title}】API 核验已完成。", "daily")
+                    continue
 
-            needs_retry = False
-            if api_done is False:
-                needs_retry = True
-            else:
-                driver.get(DASHBOARD_URL)
-                wait_for_document_ready(driver, 15, stop_event=stop_event)
-                if human_sleep(2.4, 3.4, stop_event):
-                    break
-                refreshed = inspector._parse_dashboard().get("dailySetCards") or []
-                match = next(
-                    (x for x in refreshed if x["title"] == card.title or (card.url and x.get("url") == card.url)),
-                    None,
-                )
-                if match and not match.get("completed"):
+                needs_retry = False
+                if api_done is False:
                     needs_retry = True
-
-            if needs_retry and not (stop_event and stop_event.is_set()):
-                logger.warn(f"【{card.title}】首次核验未打勾，正在重试一次...", "daily")
-                _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event, is_retry=True)
-                if stop_event and stop_event.is_set():
-                    break
-                api_retry_done = _verify_card_completed_via_api(driver, card, "daily_set")
-                if api_retry_done is None and not (stop_event and stop_event.is_set()):
+                else:
                     driver.get(DASHBOARD_URL)
                     wait_for_document_ready(driver, 15, stop_event=stop_event)
-                    if human_sleep(2.2, 3.2, stop_event):
+                    if human_sleep(2.4, 3.4, stop_event):
                         break
+                    refreshed = _call_parse_dashboard(inspector, stop_event=stop_event, force_reload=False).get("dailySetCards") or []
+                    match = next(
+                        (x for x in refreshed if x["title"] == card.title or (card.url and x.get("url") == card.url)),
+                        None,
+                    )
+                    if match and not match.get("completed"):
+                        needs_retry = True
+
+                if needs_retry and not (stop_event and stop_event.is_set()):
+                    logger.warn(f"【{card.title}】首次核验未打勾，正在重试一次...", "daily")
+                    _click_card_and_execute(driver, card, DASHBOARD_URL, stop_event=stop_event, is_retry=True)
+                    if stop_event and stop_event.is_set():
+                        break
+                    api_retry_done = _verify_card_completed_via_api(driver, card, "daily_set", stop_event=stop_event)
+                    if api_retry_done is None and not (stop_event and stop_event.is_set()):
+                        driver.get(DASHBOARD_URL)
+                        wait_for_document_ready(driver, 15, stop_event=stop_event)
+                        if human_sleep(2.2, 3.2, stop_event):
+                            break
+            except Exception as card_err:
+                if stop_event and stop_event.is_set():
+                    break
+                if _is_fatal_driver_error(card_err):
+                    raise
+                logger.warn(f"每日活动【{card.title}】执行异常，跳过并继续下一项: {card_err}", "daily")
+                try:
+                    driver.get(DASHBOARD_URL)
+                    wait_for_document_ready(driver, 15, stop_event=stop_event)
+                except Exception:
+                    pass
 
         if stop_event and stop_event.is_set():
             logger.info("每日活动已响应停止信号，安全退出。", "daily")
             return {"total": len(cards), "executed": executed, "verified_done": sum(1 for c in cards if c.completed)}
 
-        # Final summary via API first, falling back to DOM
-        api_promos = _extract_api_promos(_get_getuserinfo_in_browser(driver), "daily_set")
+        # Final summary via API first, falling back to freshly reloaded DOM
+        api_promos = _extract_api_promos(_get_getuserinfo_in_browser(driver, stop_event=stop_event), "daily_set")
         if api_promos:
             total = len(api_promos)
             verified_done = sum(1 for p in api_promos if p.get("complete"))
         else:
-            final_cards = inspector._parse_dashboard().get("dailySetCards") or []
+            final_cards = _call_parse_dashboard(inspector, stop_event=stop_event, force_reload=True).get("dailySetCards") or []
             total = len(final_cards)
             verified_done = sum(1 for c in final_cards if c.get("completed"))
 
@@ -585,7 +685,7 @@ def run_earn_daily_tasks(
                 used_pre_data = True
 
         if not used_pre_data:
-            bundle = inspector._parse_earn_page(include_search_breakdown=False)
+            bundle = _call_parse_earn(inspector, include_search_breakdown=False, stop_event=stop_event, force_reload=False)
             earn = bundle.get("earn") or {}
             daily_cards = _coerce_cards(earn.get("earnDailyCards") or [], "earn_daily")
             punch_cards = _coerce_cards(earn.get("punchCards") or [], "punch_card", is_punchcard=True)
@@ -619,67 +719,91 @@ def run_earn_daily_tasks(
         for card in pending_daily:
             if stop_event and stop_event.is_set():
                 break
-            if not _click_card_and_execute(driver, card, EARN_URL, stop_event=stop_event):
+            try:
+                if not _click_card_and_execute(driver, card, EARN_URL, stop_event=stop_event):
+                    if stop_event and stop_event.is_set():
+                        break
+                executed += 1
                 if stop_event and stop_event.is_set():
                     break
-            executed += 1
-            if stop_event and stop_event.is_set():
-                break
 
-            # Verify card turned completed via in-browser getuserinfo API first; fall back to DOM
-            api_done = _verify_card_completed_via_api(driver, card, "earn_daily")
-            if api_done is True:
-                logger.success(f"日常任务【{card.title}】API 核验已完成。", "daily")
-                continue
+                # Verify card turned completed via in-browser getuserinfo API first; fall back to DOM
+                api_done = _verify_card_completed_via_api(driver, card, "earn_daily", stop_event=stop_event)
+                if api_done is True:
+                    logger.success(f"日常任务【{card.title}】API 核验已完成。", "daily")
+                    continue
 
-            needs_retry = False
-            if api_done is False:
-                needs_retry = True
-            else:
-                driver.get(EARN_URL)
-                wait_for_document_ready(driver, 15, stop_event=stop_event)
-                if human_sleep(2.4, 3.4, stop_event):
-                    break
-                refreshed = (inspector._parse_earn_page(include_search_breakdown=False).get("earn") or {}).get("earnDailyCards") or []
-                match = next(
-                    (x for x in refreshed if x["title"] == card.title or (card.url and x.get("url") == card.url)),
-                    None,
-                )
-                if match and not match.get("completed"):
+                needs_retry = False
+                if api_done is False:
                     needs_retry = True
-
-            if needs_retry and not (stop_event and stop_event.is_set()):
-                logger.warn(f"日常任务【{card.title}】首次未同步完成，重试一次...", "daily")
-                _click_card_and_execute(driver, card, EARN_URL, stop_event=stop_event, is_retry=True)
-                if stop_event and stop_event.is_set():
-                    break
-                api_retry_done = _verify_card_completed_via_api(driver, card, "earn_daily")
-                if api_retry_done is None and not (stop_event and stop_event.is_set()):
+                else:
                     driver.get(EARN_URL)
                     wait_for_document_ready(driver, 15, stop_event=stop_event)
-                    if human_sleep(2.2, 3.2, stop_event):
+                    if human_sleep(2.4, 3.4, stop_event):
                         break
+                    refreshed = (_call_parse_earn(inspector, include_search_breakdown=False, stop_event=stop_event, force_reload=False).get("earn") or {}).get("earnDailyCards") or []
+                    match = next(
+                        (x for x in refreshed if x["title"] == card.title or (card.url and x.get("url") == card.url)),
+                        None,
+                    )
+                    if match and not match.get("completed"):
+                        needs_retry = True
+
+                if needs_retry and not (stop_event and stop_event.is_set()):
+                    logger.warn(f"日常任务【{card.title}】首次未同步完成，重试一次...", "daily")
+                    _click_card_and_execute(driver, card, EARN_URL, stop_event=stop_event, is_retry=True)
+                    if stop_event and stop_event.is_set():
+                        break
+                    api_retry_done = _verify_card_completed_via_api(driver, card, "earn_daily", stop_event=stop_event)
+                    if api_retry_done is None and not (stop_event and stop_event.is_set()):
+                        driver.get(EARN_URL)
+                        wait_for_document_ready(driver, 15, stop_event=stop_event)
+                        if human_sleep(2.2, 3.2, stop_event):
+                            break
+            except Exception as card_err:
+                if stop_event and stop_event.is_set():
+                    break
+                if _is_fatal_driver_error(card_err):
+                    raise
+                logger.warn(f"日常任务【{card.title}】执行异常，跳过并继续下一项: {card_err}", "daily")
+                try:
+                    driver.get(EARN_URL)
+                    wait_for_document_ready(driver, 15, stop_event=stop_event)
+                except Exception:
+                    pass
 
         for pcard in pending_punch:
             if stop_event and stop_event.is_set():
                 break
-            if not _click_card_and_execute(driver, pcard, EARN_URL, stop_event=stop_event):
+            try:
+                if not _click_card_and_execute(driver, pcard, EARN_URL, stop_event=stop_event):
+                    if stop_event and stop_event.is_set():
+                        break
+                executed += 1
                 if stop_event and stop_event.is_set():
                     break
-            executed += 1
-            if stop_event and stop_event.is_set():
-                break
-            driver.get(EARN_URL)
-            wait_for_document_ready(driver, 15, stop_event=stop_event)
-            if human_sleep(2.0, 3.0, stop_event):
-                break
+                driver.get(EARN_URL)
+                wait_for_document_ready(driver, 15, stop_event=stop_event)
+                if human_sleep(2.0, 3.0, stop_event):
+                    break
+            except Exception as card_err:
+                if stop_event and stop_event.is_set():
+                    break
+                if _is_fatal_driver_error(card_err):
+                    raise
+                logger.warn(f"周期任务【{pcard.title}】执行异常，跳过并继续下一项: {card_err}", "daily")
+                try:
+                    driver.get(EARN_URL)
+                    wait_for_document_ready(driver, 15, stop_event=stop_event)
+                except Exception:
+                    pass
 
         if stop_event and stop_event.is_set():
             logger.info("日常任务已响应停止信号，安全退出。", "daily")
             return {"total": len(daily_cards), "executed": executed, "verified_done": sum(1 for c in daily_cards if c.completed)}
 
-        # Compute final completion summary via API if possible, else DOM fallback
-        api_more = _extract_api_promos(_get_getuserinfo_in_browser(driver), "earn_daily")
+        # Compute final completion summary via API if possible, else freshly reloaded DOM fallback
+        api_more = _extract_api_promos(_get_getuserinfo_in_browser(driver, stop_event=stop_event), "earn_daily")
         if api_more and daily_cards:
             matched_done = 0
             matched_total = 0
@@ -696,7 +820,7 @@ def run_earn_daily_tasks(
                 )
                 return {"total": matched_total, "executed": executed, "verified_done": matched_done}
 
-        final_earn = inspector._parse_earn_page(include_search_breakdown=False).get("earn") or {}
+        final_earn = _call_parse_earn(inspector, include_search_breakdown=False, stop_event=stop_event, force_reload=True).get("earn") or {}
         final_cards = final_earn.get("earnDailyCards") or []
         verified_done = sum(1 for c in final_cards if c.get("completed"))
         logger.success(

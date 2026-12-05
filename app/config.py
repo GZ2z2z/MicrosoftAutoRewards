@@ -5,6 +5,7 @@ Core application configuration and frozen-aware path management.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 
 def get_bundle_dir() -> Path:
@@ -40,7 +41,84 @@ LOGS_DIR = APP_DIR / "logs"
 CONFIG_FILE = DATA_DIR / "app_config.json"
 
 _CONFIG_LOCK = threading.RLock()
+_CONFIG_FILE_LOCK_LOCAL = threading.local()
 _ACCOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Union[str, Path], timeout: float = 5.0) -> Iterator[bool]:
+    """
+    Cross-process advisory file lock (msvcrt on Windows, fcntl on POSIX).
+    Never unlinks the lockfile on release to avoid cross-process inode races.
+    Yields True if the lock was acquired, False on timeout/error.
+    """
+    target = Path(lock_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle = None
+    acquired = False
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    try:
+        try:
+            handle = open(target, "a+b")
+        except OSError:
+            yield False
+            return
+
+        while True:
+            try:
+                handle.seek(0)
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.025)
+
+        yield acquired
+    finally:
+        if handle is not None:
+            if acquired:
+                try:
+                    handle.seek(0)
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _config_transaction_lock() -> Iterator[None]:
+    """Re-entrant in-process RLock + cross-process file lock for app_config.json."""
+    with _CONFIG_LOCK:
+        depth = int(getattr(_CONFIG_FILE_LOCK_LOCAL, "depth", 0))
+        _CONFIG_FILE_LOCK_LOCAL.depth = depth + 1
+        try:
+            if depth == 0:
+                lock_path = Path(CONFIG_FILE).with_name(".app_config.lock")
+                with file_lock(lock_path, timeout=5.0):
+                    yield
+            else:
+                yield
+        finally:
+            _CONFIG_FILE_LOCK_LOCAL.depth = max(0, int(getattr(_CONFIG_FILE_LOCK_LOCAL, "depth", 1)) - 1)
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "accounts": [],
@@ -50,6 +128,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "time": "08:30",
         "retry_interval_min": 60,
+        "max_daily_attempts": 2,
         "run_on_startup": True,
         "auto_run_on_launch": False,
         "win_task_installed": False,
@@ -67,12 +146,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "browser": {
         "engine": "edge",
-        "headless_for_tasks": False,
-        "edge_browse_mode": "background_window",
+        "headless_for_tasks": True,
+        "edge_browse_mode": "headless",
         "min_search_delay": 20.0,
         "max_search_delay": 45.0,
         "edge_browse_max_extra_min": 15,
-        "api_first_inspect": True,
         "mobile_read_delay_min": 18.0,
         "mobile_read_delay_max": 42.0,
     },
@@ -179,11 +257,14 @@ def _ensure_dirs():
 def _bootstrap_accounts(cfg: Dict[str, Any]) -> Dict[str, Any]:
     accounts: List[Dict[str, Any]] = cfg.get("accounts") or []
     existing_ids = {a.get("id") for a in accounts}
-    existing_dirs = {
-        str(Path(a.get("profile_dir", "")).resolve())
-        for a in accounts
-        if a.get("profile_dir")
-    }
+    existing_dirs = set()
+    for a in accounts:
+        raw_dir = a.get("profile_dir")
+        if raw_dir:
+            p = Path(raw_dir)
+            if not p.is_absolute():
+                p = APP_DIR / p
+            existing_dirs.add(str(p.resolve()))
 
     if not cfg.get("legacy_migrated"):
         legacy_edge = APP_DIR / "edge_profile"
@@ -226,12 +307,13 @@ def _bootstrap_accounts(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
-def load_config() -> Dict[str, Any]:
-    with _CONFIG_LOCK:
+def load_config(raise_on_error: bool = False) -> Dict[str, Any]:
+    with _config_transaction_lock():
         _ensure_dirs()
         loaded: Dict[str, Any] = {}
         had_file = CONFIG_FILE.exists()
         parse_failed = False
+        last_err: Optional[Exception] = None
 
         if had_file:
             for attempt in range(3):
@@ -242,9 +324,11 @@ def load_config() -> Dict[str, Any]:
                         raise ValueError("Config root is not a JSON object")
                     loaded = parsed
                     parse_failed = False
+                    last_err = None
                     break
-                except Exception:
+                except Exception as exc:
                     parse_failed = True
+                    last_err = exc
                     if attempt < 2:
                         time.sleep(0.05)
 
@@ -256,11 +340,15 @@ def load_config() -> Dict[str, Any]:
                         shutil.copy2(CONFIG_FILE, backup_path)
                 except Exception:
                     pass
+                if raise_on_error:
+                    raise RuntimeError(f"Failed to read/parse {CONFIG_FILE}: {last_err}") from last_err
                 cfg = _deep_merge(DEFAULT_CONFIG, {})
                 return _bootstrap_accounts(cfg)
 
         cfg = _deep_merge(DEFAULT_CONFIG, loaded)
-        before_str = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+        if isinstance(cfg.get("browser"), dict):
+            cfg["browser"].pop("api_first_inspect", None)
+        before_str = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
         cfg = _bootstrap_accounts(cfg)
         after_str = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
         if not had_file or before_str != after_str:
@@ -269,17 +357,19 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    with _CONFIG_LOCK:
+    with _config_transaction_lock():
         _ensure_dirs()
         merged = _deep_merge(DEFAULT_CONFIG, cfg)
+        if isinstance(merged.get("browser"), dict):
+            merged["browser"].pop("api_first_inspect", None)
         atomic_write_json(CONFIG_FILE, merged)
         return merged
 
 
 def mutate_config(fn: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
-    """Thread-safe atomic read-modify-write helper protected by _CONFIG_LOCK."""
-    with _CONFIG_LOCK:
-        cfg = load_config()
+    """Thread-safe and cross-process atomic read-modify-write helper."""
+    with _config_transaction_lock():
+        cfg = load_config(raise_on_error=True)
         res = fn(cfg)
         if isinstance(res, dict) and res is not cfg:
             cfg = res

@@ -92,6 +92,7 @@ class RewardsInspector:
         self.driver = driver
         self.account = account or {}
         self.stop_event = stop_event
+        self._last_dashboard_nav_ts: float = 0.0
 
     def _ev(self, stop_event=None):
         return stop_event if stop_event is not None else self.stop_event
@@ -114,6 +115,7 @@ class RewardsInspector:
         try:
             if navigate:
                 self.driver.get(DASHBOARD_URL)
+                self._last_dashboard_nav_ts = time.monotonic()
                 if ev and ev.is_set():
                     return False
                 _call_with_stop_event(wait_for_document_ready, self.driver, 15, stop_event=ev)
@@ -162,16 +164,58 @@ class RewardsInspector:
         """Fetch live search counters via in-browser fetch('/api/getuserinfo?type=1')."""
         return get_search_status_via_api(self.driver, stop_event=self._ev(stop_event))
 
+    def _expand_dashboard_sections(self, stop_event=None) -> bool:
+        """Expand collapsed '每日活动 (Daily Set)' and '活动 (Activities)' accordions on /dashboard."""
+        ev = self._ev(stop_event)
+        if ev and ev.is_set():
+            return False
+        try:
+            toggled = self.driver.execute_script(
+                r"""
+                let clicked = 0;
+                const h2s = Array.from(document.querySelectorAll('h2'));
+                for (const h of h2s) {
+                    const t = (h.innerText || h.textContent || '').trim();
+                    const low = t.toLowerCase();
+                    if (t.startsWith('每日活动') || low.startsWith('daily set') ||
+                        t.startsWith('活动') || low.startsWith('activities')) {
+                        const selfBtn = h.closest('button[aria-expanded="false"]');
+                        const p1Btn = h.parentElement ? h.parentElement.querySelector('button[aria-expanded="false"]') : null;
+                        const p2Btn = h.closest('div') && h.closest('div').parentElement
+                            ? h.closest('div').parentElement.querySelector('button[aria-expanded="false"]')
+                            : null;
+                        const target = selfBtn || p1Btn || p2Btn;
+                        if (target) {
+                            target.click();
+                            clicked++;
+                        }
+                    }
+                }
+                for (const b of document.querySelectorAll('button[aria-label="每日活动"][aria-expanded="false"], button[aria-label="活动"][aria-expanded="false"], button[aria-label="Daily Set"][aria-expanded="false"], button[aria-label="Activities"][aria-expanded="false"]')) {
+                    b.click();
+                    clicked++;
+                }
+                return clicked > 0;
+                """
+            )
+            return bool(toggled)
+        except Exception:
+            return False
+
     def _read_dashboard_web_extras(self, stop_event=None) -> Dict[str, Any]:
         """
         Lightweight, non-navigating DOM read on the already-loaded /dashboard page
         to extract web-only fields (claimablePoints, edgeBrowse tile, mobileApp tile,
         accountName, streakDays) without extra page loads.
+        Expands collapsed '活动'/'Activities' accordions first so Edge/Mobile tiles are visible.
         """
         ev = self._ev(stop_event)
         if ev and ev.is_set():
             return {}
         try:
+            if self._expand_dashboard_sections(stop_event=ev):
+                if _sleep_interruptible(0.8, ev):
+                    return {}
             raw = self.driver.execute_script(
                 r"""
                 const result = {
@@ -270,13 +314,14 @@ class RewardsInspector:
         except Exception:
             return {}
 
-    def _parse_dashboard(self, stop_event=None) -> Dict[str, Any]:
+    def _parse_dashboard(self, stop_event=None, force_reload: bool = False) -> Dict[str, Any]:
         ev = self._ev(stop_event)
         if ev and ev.is_set():
             return {}
         try:
-            if "rewards.bing.com/dashboard" not in (self.driver.current_url or "").lower():
+            if force_reload or "rewards.bing.com/dashboard" not in (self.driver.current_url or "").lower():
                 self.driver.get(DASHBOARD_URL)
+                self._last_dashboard_nav_ts = time.monotonic()
                 if ev and ev.is_set():
                     return {}
                 _call_with_stop_event(wait_for_document_ready, self.driver, 15, stop_event=ev)
@@ -288,34 +333,7 @@ class RewardsInspector:
 
             # Ensure BOTH "每日活动 (Daily Set)" and "活动 (Activities)" sections are expanded if collapsed
             try:
-                toggled = self.driver.execute_script(
-                    r"""
-                    let clicked = 0;
-                    const h2s = Array.from(document.querySelectorAll('h2'));
-                    for (const h of h2s) {
-                        const t = (h.innerText || h.textContent || '').trim();
-                        const low = t.toLowerCase();
-                        if (t.startsWith('每日活动') || low.startsWith('daily set') ||
-                            t.startsWith('活动') || low.startsWith('activities')) {
-                            const selfBtn = h.closest('button[aria-expanded="false"]');
-                            const p1Btn = h.parentElement ? h.parentElement.querySelector('button[aria-expanded="false"]') : null;
-                            const p2Btn = h.closest('div') && h.closest('div').parentElement
-                                ? h.closest('div').parentElement.querySelector('button[aria-expanded="false"]')
-                                : null;
-                            const target = selfBtn || p1Btn || p2Btn;
-                            if (target) {
-                                target.click();
-                                clicked++;
-                            }
-                        }
-                    }
-                    for (const b of document.querySelectorAll('button[aria-label="每日活动"][aria-expanded="false"], button[aria-label="活动"][aria-expanded="false"], button[aria-label="Daily Set"][aria-expanded="false"], button[aria-label="Activities"][aria-expanded="false"]')) {
-                        b.click();
-                        clicked++;
-                    }
-                    return clicked > 0;
-                    """
-                )
+                toggled = self._expand_dashboard_sections(stop_event=ev)
                 if toggled and _sleep_interruptible(1.0, ev):
                     return {}
             except Exception:
@@ -449,26 +467,19 @@ class RewardsInspector:
                     return ht.startsWith('每日活动') || low.startsWith('daily set');
                 });
                 if (dailyH2) {
-                    const allEls = Array.from(document.querySelectorAll('h2, a[href]'));
+                    const allEls = Array.from(document.querySelectorAll('h2, a[href], button, [role="link"], [role="button"]'));
                     let inDaily = false;
                     const seen = new Set();
-                    for (const el of allEls) {
-                        if (el.tagName === 'H2') {
-                            if (el === dailyH2) { inDaily = true; continue; }
-                            if (inDaily) break;
-                            continue;
-                        }
-                        if (!inDaily) continue;
-                        const href = el.getAttribute('href') || '';
-                        if (!href || href.includes('/redeem') || href.includes('/refer')) continue;
+                    const capturedEls = [];
 
+                    const pushCardFromEl = (el, href) => {
                         const rawText = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
                         const lines = rawText.split('\n').map(s => s.trim()).filter(Boolean);
-                        let url = href;
+                        let url = href || '';
                         if (url.startsWith('/')) url = 'https://rewards.bing.com' + url;
 
                         let title = lines.length > 0 ? lines[0] : '';
-                        if (!title) {
+                        if (!title && url) {
                             try {
                                 const u = new URL(url, location.origin);
                                 const q = u.searchParams.get('q');
@@ -476,9 +487,9 @@ class RewardsInspector:
                             } catch (e) {}
                         }
                         if (!title) title = '每日活动';
-                        if (seen.has(title) && seen.has(url)) continue;
+                        if (seen.has(title) && (!url || seen.has(url))) return false;
                         seen.add(title);
-                        seen.add(url);
+                        if (url) seen.add(url);
 
                         const fullText = rawText.replace(/\s+/g, ' ').trim();
                         let pts = 0;
@@ -492,6 +503,7 @@ class RewardsInspector:
                                          /(?:^|\s)Completed(?:\s|$)/i.test(fullText);
                         const locked = /未解锁|locked|仅限|app\s*only/i.test(fullText);
 
+                        capturedEls.push(el);
                         result.dailySetCards.push({
                             title,
                             points: pts,
@@ -499,7 +511,57 @@ class RewardsInspector:
                             locked,
                             url
                         });
-                        if (result.dailySetCards.length >= 3) break;
+                        return true;
+                    };
+
+                    // First pass: capture classic a[href] cards inside the Daily Set section
+                    const sectionInteractive = [];
+                    for (const el of allEls) {
+                        if (el.tagName === 'H2') {
+                            if (el === dailyH2) { inDaily = true; continue; }
+                            if (inDaily) break;
+                            continue;
+                        }
+                        if (!inDaily) continue;
+                        if (el.tagName === 'A') {
+                            const href = el.getAttribute('href') || '';
+                            if (href.includes('/redeem')) {
+                                continue;
+                            }
+                            if (!href || href.startsWith('javascript:') || href === '#') {
+                                sectionInteractive.push(el);
+                                continue;
+                            }
+                            pushCardFromEl(el, href);
+                            if (result.dailySetCards.length >= 3) break;
+                        } else {
+                            sectionInteractive.push(el);
+                        }
+                    }
+
+                    // Second pass: if fewer than 3 cards were found (e.g. button/modal/inline Daily Poll card),
+                    // capture non-link interactive cards within the Daily Set section
+                    if (result.dailySetCards.length < 3) {
+                        for (const el of sectionInteractive) {
+                            if (result.dailySetCards.length >= 3) break;
+                            if (capturedEls.some(c => c === el || c.contains(el) || el.contains(c))) continue;
+                            if (el.hasAttribute('aria-expanded')) continue;
+                            const aria = (el.getAttribute('aria-label') || '').trim();
+                            if (/^(每日活动|活动|daily set|activities|next|previous|上一页|下一页|向左|向右|关闭|close)$/i.test(aria)) continue;
+
+                            const rawText = (el.innerText || el.textContent || '').trim();
+                            const fullText = rawText.replace(/\s+/g, ' ').trim();
+                            if (!fullText || fullText.length < 2 || fullText.length > 220) continue;
+                            if (/^(每日活动|daily set|查看更多|see more|展开|收起|上一页|下一页)$/i.test(fullText)) continue;
+
+                            const lines = rawText.split('\n').map(s => s.trim()).filter(Boolean);
+                            const looksLikeCard = /\+\s*\d+/.test(fullText) ||
+                                                  /(?:已完成|Completed|投票|Poll|问答|Quiz|测验)/i.test(fullText) ||
+                                                  (lines.length >= 2 && /\b\d{1,3}\b/.test(lines[lines.length - 1]));
+                            if (!looksLikeCard) continue;
+
+                            pushCardFromEl(el, '');
+                        }
                     }
                 }
 
@@ -512,12 +574,17 @@ class RewardsInspector:
                 return {}
             raise
 
-    def _parse_earn_page(self, include_search_breakdown: bool = True, stop_event=None) -> Dict[str, Any]:
+    def _parse_earn_page(
+        self,
+        include_search_breakdown: bool = True,
+        stop_event=None,
+        force_reload: bool = False,
+    ) -> Dict[str, Any]:
         ev = self._ev(stop_event)
         if ev and ev.is_set():
             return {"earn": {}, "breakdown": None}
         try:
-            if "rewards.bing.com/earn" not in (self.driver.current_url or "").lower():
+            if force_reload or "rewards.bing.com/earn" not in (self.driver.current_url or "").lower():
                 self.driver.get(EARN_URL)
                 if ev and ev.is_set():
                     return {"earn": {}, "breakdown": None}
@@ -804,18 +871,18 @@ class RewardsInspector:
                     return None
         return None
 
-    def get_edge_browse_tile(self, stop_event=None) -> Optional[Dict[str, Any]]:
+    def get_edge_browse_tile(self, stop_event=None, force_reload: bool = False) -> Optional[Dict[str, Any]]:
         """Read Edge 30-min browsing tile from /dashboard, falling back to /earn streakTiles."""
         ev = self._ev(stop_event)
         if ev and ev.is_set():
             return None
-        dash = self._parse_dashboard(stop_event=ev)
+        dash = self._parse_dashboard(stop_event=ev, force_reload=force_reload)
         if ev and ev.is_set():
             return None
         tile = (dash.get("activities") or {}).get("edgeBrowse")
         if tile:
             return tile
-        earn_bundle = self._parse_earn_page(include_search_breakdown=False, stop_event=ev)
+        earn_bundle = self._parse_earn_page(include_search_breakdown=False, stop_event=ev, force_reload=force_reload)
         earn = earn_bundle.get("earn") or {}
         return (earn.get("streakTiles") or {}).get("edgeBrowse")
 
@@ -910,15 +977,29 @@ class RewardsInspector:
             notes=["stopped"],
         )
 
-    def fetch_full_snapshot(self, save_cache: bool = True, stop_event=None) -> DailySnapshot:
+    def fetch_full_snapshot(
+        self,
+        save_cache: bool = True,
+        stop_event=None,
+        force_reload: Optional[bool] = None,
+    ) -> DailySnapshot:
         ev = self._ev(stop_event)
         if ev and ev.is_set():
             return self._empty_stopped_snapshot()
 
         try:
             cur_url = (self.driver.current_url or "").lower()
-            if "rewards.bing.com" not in cur_url:
+            on_dashboard = "rewards.bing.com/dashboard" in cur_url
+            recently_loaded = (
+                self._last_dashboard_nav_ts > 0.0
+                and (time.monotonic() - self._last_dashboard_nav_ts) < 8.0
+            )
+            should_nav_dashboard = (not on_dashboard) or (
+                force_reload is True or (force_reload is None and not recently_loaded)
+            )
+            if should_nav_dashboard:
                 self.driver.get(DASHBOARD_URL)
+                self._last_dashboard_nav_ts = time.monotonic()
                 if ev and ev.is_set():
                     return self._empty_stopped_snapshot()
                 _call_with_stop_event(wait_for_document_ready, self.driver, 15, stop_event=ev)
@@ -1099,17 +1180,38 @@ class RewardsInspector:
         except Exception:
             pass
 
-        if mob_tile:
+        # Merge authoritative DAPI /dapi/me check-in & Read-to-Earn status in DOM fallback too,
+        # so lagging web dashboard tiles (e.g. US region) do not falsely report 0/1 after DAPI succeeds.
+        dapi_summary = None
+        if oauth_ready and not (ev and ev.is_set()):
+            dapi_summary = self._fetch_dapi_summary_best_effort(stop_event=ev)
+
+        if mob_tile or (isinstance(dapi_summary, dict) and dapi_summary.get("checkin_available")):
+            tile_cur = int(mob_tile["current"]) if mob_tile else 0
+            tile_tgt = int(mob_tile["target"]) if mob_tile else int((dapi_summary or {}).get("checkin_target") or 1)
+            tile_streak = int((mob_tile.get("days") or mob_tile.get("streak") or 0)) if mob_tile else 0
+            dapi_done = bool(isinstance(dapi_summary, dict) and dapi_summary.get("checkin_completed"))
+            dapi_cur = int((dapi_summary or {}).get("checkin_current") or (1 if dapi_done else 0))
+            dapi_streak = int((dapi_summary or {}).get("checkin_streak") or 0)
+            merged_cur = max(tile_cur, dapi_cur)
+            merged_done = (tile_tgt > 0 and merged_cur >= tile_tgt) or dapi_done
             mob_status = MobileCheckInStatus(
                 available=True,
-                current=mob_tile["current"],
-                target=mob_tile["target"],
-                streak_days=mob_tile.get("days") or mob_tile.get("streak") or 0,
-                completed=mob_tile["current"] >= mob_tile["target"],
-                oauth_ready=oauth_ready,
+                current=merged_cur,
+                target=tile_tgt or 1,
+                streak_days=tile_streak or dapi_streak,
+                completed=merged_done,
+                oauth_ready=oauth_ready or bool((dapi_summary or {}).get("oauth_ready")),
+                read_to_earn_current=int((dapi_summary or {}).get("read_to_earn_current") or 0),
+                read_to_earn_max=int((dapi_summary or {}).get("read_to_earn_max") or 0),
             )
         else:
-            mob_status = MobileCheckInStatus(available=False, oauth_ready=oauth_ready)
+            mob_status = MobileCheckInStatus(
+                available=False,
+                oauth_ready=oauth_ready,
+                read_to_earn_current=int((dapi_summary or {}).get("read_to_earn_current") or 0),
+                read_to_earn_max=int((dapi_summary or {}).get("read_to_earn_max") or 0),
+            )
 
         snapshot = DailySnapshot(
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

@@ -252,6 +252,56 @@ class BingSearcher:
                         return False
                     self.driver.get(f"https://www.bing.com/search?q={urllib.parse.quote(query)}")
 
+            # Wait briefly for navigation to begin so wait_for_document_ready does not return 0ms
+            # against the previous SERP's already-complete document.readyState!
+            nav_started = False
+            nav_deadline = time.monotonic() + 2.0
+            while time.monotonic() < nav_deadline:
+                if stop_event and stop_event.is_set():
+                    return False
+                try:
+                    cur_u = self.driver.current_url or ""
+                    if prev_url and cur_u != prev_url:
+                        nav_started = True
+                        break
+                    rs = self.driver.execute_script("return document.readyState;")
+                    if rs and rs != "complete":
+                        nav_started = True
+                        break
+                except Exception:
+                    nav_started = True
+                    break
+                if interruptible_sleep(0.15, stop_event):
+                    return False
+
+            # If Enter didn't trigger navigation (e.g. lost focus), try clicking Bing's native search button
+            if not nav_started and not (stop_event and stop_event.is_set()):
+                try:
+                    submit_btns = self.driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "#sb_form_go, label[for='sb_form_go'], #search_icon",
+                    )
+                    for sb in submit_btns:
+                        try:
+                            if sb.is_displayed():
+                                if native_click(self.driver, sb, pause_range=(0.1, 0.25), js_fallback=True, stop_event=stop_event):
+                                    retry_deadline = time.monotonic() + 2.0
+                                    while time.monotonic() < retry_deadline:
+                                        if stop_event and stop_event.is_set():
+                                            return False
+                                        try:
+                                            if (self.driver.current_url or "") != prev_url:
+                                                break
+                                        except Exception:
+                                            break
+                                        if interruptible_sleep(0.15, stop_event):
+                                            return False
+                                break
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+
         wait_for_document_ready(self.driver, 12, stop_event=stop_event)
         return not (stop_event and stop_event.is_set())
 
@@ -343,73 +393,77 @@ class BingSearcher:
     def _check_progress(self, state: Dict[str, Any], stop_event=None) -> SearchStatus:
         """
         Check live Bing search progress using in-browser /api/getuserinfo?type=1 first
-        (minimal latency, zero /earn DOM reload), falling back to inspector.get_search_status_only().
+        (minimal latency, zero /earn DOM reload), falling back to inspector.get_search_status_only()
+        on the helper rewards_tab so search_tab stays cleanly on bing.com.
         """
         if stop_event and stop_event.is_set():
             return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
 
-        # 1. Try inspector's dedicated API helper if provided by core-api
+        # 1. Try inspector's dedicated API helper once (with stop_event forwarded)
         api_method = getattr(self.inspector, "get_search_status_via_api", None)
         if callable(api_method):
+            def _call_api():
+                try:
+                    return api_method(stop_event=stop_event)
+                except TypeError:
+                    return api_method()
+
             try:
                 cur_url = (self.driver.current_url or "").lower()
                 if "rewards.bing.com" in cur_url:
-                    st = api_method()
+                    st = _call_api()
                     if _is_valid_search_status(st):
                         return st
                 else:
-                    # Try via persistent rewards helper tab if available, or direct call
-                    st = self._run_on_rewards_tab(state, api_method, stop_event=stop_event)
+                    st = self._run_on_rewards_tab(state, _call_api, stop_event=stop_event)
                     if _is_valid_search_status(st):
                         return st
             except Exception:
                 if stop_event and stop_event.is_set():
                     return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
-
-        if stop_event and stop_event.is_set():
-            return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
-
-        # 2. Try in-browser fetch_getuserinfo_in_browser directly from rewards_api
-        try:
-            from app.engine.rewards_api import fetch_getuserinfo_in_browser  # type: ignore
-        except Exception:
-            fetch_getuserinfo_in_browser = None
-
-        if callable(fetch_getuserinfo_in_browser):
+        else:
+            # Only invoke fetch_getuserinfo_in_browser directly when inspector lacks get_search_status_via_api
             try:
-                def _call_in_browser():
-                    raw = fetch_getuserinfo_in_browser(self.driver)
-                    return _parse_pc_search_from_getuserinfo(raw)
-
-                st = self._run_on_rewards_tab(state, _call_in_browser, stop_event=stop_event)
-                if _is_valid_search_status(st):
-                    return st
+                from app.engine.rewards_api import fetch_getuserinfo_in_browser  # type: ignore
             except Exception:
-                if stop_event and stop_event.is_set():
-                    return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
+                fetch_getuserinfo_in_browser = None
+
+            if callable(fetch_getuserinfo_in_browser):
+                try:
+                    def _call_in_browser():
+                        raw = fetch_getuserinfo_in_browser(self.driver, stop_event=stop_event)
+                        return _parse_pc_search_from_getuserinfo(raw)
+
+                    st = self._run_on_rewards_tab(state, _call_in_browser, stop_event=stop_event)
+                    if _is_valid_search_status(st):
+                        return st
+                except Exception:
+                    if stop_event and stop_event.is_set():
+                        return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
 
         if stop_event and stop_event.is_set():
             return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
 
-        # 3. Fallback to inspector's standard get_search_status_only()
-        try:
-            search_tab = self.driver.current_window_handle
-        except Exception:
-            search_tab = None
+        # 2. Fallback to inspector's DOM status check ON rewards_tab so search_tab is not hijacked
+        def _call_dom_fallback():
+            try:
+                return self.inspector.get_search_status_only(stop_event=stop_event)
+            except TypeError:
+                return self.inspector.get_search_status_only()
 
         try:
-            st = self.inspector.get_search_status_only(stop_event=stop_event)
-        except TypeError:
-            st = self.inspector.get_search_status_only()
+            st = self._run_on_rewards_tab(state, _call_dom_fallback, stop_event=stop_event)
+            if st is None:
+                st = _call_dom_fallback()
         except Exception:
             if stop_event and stop_event.is_set():
                 return SearchStatus(current=0, max_points=0, pts_per_search=3, source="stopped")
             raise
 
-        # Keep search tab usable if we didn't switch away
-        if search_tab and state.get("search_tab") and search_tab != state["search_tab"]:
+        if state.get("search_tab"):
             try:
-                self.driver.switch_to.window(state["search_tab"])
+                if state["search_tab"] in self.driver.window_handles:
+                    self.driver.switch_to.window(state["search_tab"])
             except Exception:
                 pass
         return st
@@ -589,11 +643,19 @@ class BingSearcher:
                 batch_cap = random.choice([3, 4])
                 batch_size = min(needed, batch_cap)
 
-                batch_keywords = get_search_keywords(
-                    account_id=acc_id,
-                    count=batch_size,
-                    locale=locale,
-                )
+                try:
+                    batch_keywords = get_search_keywords(
+                        account_id=acc_id,
+                        count=batch_size,
+                        locale=locale,
+                        stop_event=stop_event,
+                    )
+                except TypeError:
+                    batch_keywords = get_search_keywords(
+                        account_id=acc_id,
+                        count=batch_size,
+                        locale=locale,
+                    )
                 if stop_event and stop_event.is_set():
                     break
                 logger.info(

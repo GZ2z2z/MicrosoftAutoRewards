@@ -59,7 +59,8 @@ class TestFlow1LaunchAndUiIntegrity(unittest.TestCase):
         with isolated_config_env():
             cfg = cfg_mod.load_config()
             self.assertIs(cfg["schedule"]["auto_run_on_launch"], False)
-            self.assertTrue(cfg["browser"]["api_first_inspect"])
+            self.assertNotIn("api_first_inspect", cfg["browser"])
+            self.assertEqual(cfg["browser"]["edge_browse_mode"], "headless")
             bridge = DesktopBridge()
             state = bridge.get_state()
             self.assertIn("config", state)
@@ -88,7 +89,8 @@ class TestFlow1LaunchAndUiIntegrity(unittest.TestCase):
             self.assertEqual(cfg["schedule"]["random_jitter_min"], 30)
             self.assertEqual(cfg["schedule"]["account_gap_min"], 8)
             self.assertEqual(cfg["schedule"]["account_gap_max"], 20)
-            self.assertTrue(cfg["browser"]["api_first_inspect"])
+            self.assertEqual(cfg["schedule"]["max_daily_attempts"], 2)
+            self.assertNotIn("api_first_inspect", cfg["browser"])
             self.assertEqual(cfg["browser"]["mobile_read_delay_min"], 18.0)
 
             bridge = DesktopBridge()
@@ -141,18 +143,20 @@ class TestFlow2InspectAndSnapshotSchema(unittest.TestCase):
 
             orch = orch_mod.RewardsOrchestrator()
             with (
-                mock.patch("app.engine.rewards_api.ApiRewardsInspector.fetch_full_snapshot", return_value=None),
                 mock.patch.object(orch_mod, "create_driver", return_value=fake_drv) as mock_create,
                 mock.patch.object(orch_mod, "RewardsInspector", return_value=fake_insp),
                 mock.patch.object(orch_mod, "save_web_cookies_from_driver") as mock_save_cookies,
                 mock.patch.object(orch_mod, "cleanup_driver_process") as mock_cleanup,
+                mock.patch.object(orch_mod, "release_profile_locks") as mock_release,
             ):
                 snap_dict = orch.inspect_account(account_id="acc_fb")
 
             self.assertIsNotNone(snap_dict)
             mock_create.assert_called_once()
-            self.assertGreaterEqual(mock_save_cookies.call_count, 1, "Fallback Edge inspect must save CDP cookies")
+            self.assertEqual(mock_create.call_args.kwargs.get("mode"), "headless")
+            self.assertGreaterEqual(mock_save_cookies.call_count, 1, "Headless Edge inspect must save CDP cookies")
             mock_cleanup.assert_called_once_with(fake_drv)
+            mock_release.assert_called_once()
 
             # Verify every field required by app.js exists in serialized snapshot
             for key in (

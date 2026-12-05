@@ -11,8 +11,9 @@ and verifies balance is cleared.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.by import By
 
 from app.engine.browser import human_sleep, native_click, wait_for_document_ready
@@ -20,14 +21,22 @@ from app.engine.inspector import DASHBOARD_URL, RewardsInspector
 from app.logger import logger
 
 _CLAIM_OPEN_RE = re.compile(r"(可领取|\bclaim\b)", re.IGNORECASE)
-_CLAIM_BTN_RE = re.compile(r"(领取积分|领取|^claim\b)", re.IGNORECASE)
+_CLAIM_BTN_RE = re.compile(r"(领取积分|全部领取|立即领取|领取|^claim\b)", re.IGNORECASE)
+_STRICT_GLOBAL_CLAIM_BTN_RE = re.compile(
+    r"(领取积分|全部领取|立即领取|^领取$|^claim\s*(?:all|points|\d+)?$)",
+    re.IGNORECASE,
+)
+_CLAIM_CONTAINER_SELECTOR = (
+    "[role='dialog'], [role='alertdialog'], [aria-modal='true'], "
+    "[class*='Drawer' i], [class*='drawer' i], [class*='Flyout' i], [class*='Modal' i]"
+)
 _CLOSE_LABELS = {"关闭", "close", "✕", "×", "x"}
 
 
 def _find_claim_drawer_trigger(driver):
     """Locate the dashboard button/badge that opens the claimable points drawer."""
     try:
-        candidates = driver.find_elements(By.CSS_SELECTOR, "button, [role='button'], a[role='button']")
+        candidates = driver.find_elements(By.CSS_SELECTOR, "button, [role='button'], a")
         for el in candidates:
             try:
                 if not el.is_displayed():
@@ -51,26 +60,75 @@ def _find_claim_drawer_trigger(driver):
     return None
 
 
-def _find_dialog_claim_buttons(driver) -> List[Any]:
-    """Strictly locate visible claim buttons INSIDE [role='dialog'] only."""
-    found: List[Any] = []
+def _is_claim_button_eligible(
+    btn,
+    strict_global: bool = False,
+    exclude_ids: Optional[Set[Any]] = None,
+) -> bool:
     try:
-        btns = driver.find_elements(By.CSS_SELECTOR, "[role='dialog'] button, [role='dialog'] [role='button']")
-        for btn in btns:
-            try:
-                if not btn.is_displayed():
-                    continue
-                if btn.get_attribute("disabled") or btn.get_attribute("aria-disabled") == "true":
-                    continue
-                txt = re.sub(r"\s+", " ", (btn.text or "")).strip()
-                if not txt or txt.startswith("0"):
-                    continue
-                if txt.lower() in _CLOSE_LABELS:
-                    continue
-                if _CLAIM_BTN_RE.search(txt):
+        if exclude_ids:
+            bid = getattr(btn, "id", None)
+            if (bid is not None and bid in exclude_ids) or id(btn) in exclude_ids:
+                return False
+        if not btn.is_displayed():
+            return False
+        if btn.get_attribute("disabled") or btn.get_attribute("aria-disabled") == "true":
+            return False
+        txt = re.sub(r"\s+", " ", (btn.text or "")).strip()
+        if not txt or txt.startswith("0") or len(txt) > 60:
+            return False
+        if txt.lower() in _CLOSE_LABELS:
+            return False
+        # Never mistake the dashboard trigger badge ("3 可领取") for an inner claim action button
+        if "可领取" in txt:
+            return False
+        pattern = _STRICT_GLOBAL_CLAIM_BTN_RE if strict_global else _CLAIM_BTN_RE
+        return bool(pattern.search(txt))
+    except Exception:
+        return False
+
+
+def _find_dialog_claim_buttons(driver, exclude_el: Any = None) -> List[Any]:
+    """
+    Locate visible claim action buttons inside drawer/dialog containers first,
+    falling back strictly to exact claim action labels (e.g. '领取积分' / 'Claim points')
+    when Microsoft's Fluent UI portal omits role='dialog'.
+    Always excludes `exclude_el` (the dashboard trigger badge) regardless of locale.
+    """
+    found: List[Any] = []
+    seen_ids = set()
+    exclude_ids: Set[Any] = set()
+    if exclude_el is not None:
+        exclude_ids.add(id(exclude_el))
+        ex_id = getattr(exclude_el, "id", None)
+        if ex_id is not None:
+            exclude_ids.add(ex_id)
+
+    try:
+        scoped_selector = ", ".join(
+            f"{c} button, {c} [role='button'], {c} a[role='button']"
+            for c in _CLAIM_CONTAINER_SELECTOR.split(", ")
+        )
+        for btn in driver.find_elements(By.CSS_SELECTOR, scoped_selector):
+            if _is_claim_button_eligible(btn, strict_global=False, exclude_ids=exclude_ids):
+                bid = getattr(btn, "id", None) or id(btn)
+                if bid not in seen_ids:
+                    seen_ids.add(bid)
                     found.append(btn)
-            except Exception:
-                continue
+    except Exception:
+        pass
+
+    if found:
+        return found
+
+    # Fallback for Fluent UI drawers/portals rendered without role='dialog' or Drawer class
+    try:
+        for btn in driver.find_elements(By.CSS_SELECTOR, "button, [role='button']"):
+            if _is_claim_button_eligible(btn, strict_global=True, exclude_ids=exclude_ids):
+                bid = getattr(btn, "id", None) or id(btn)
+                if bid not in seen_ids:
+                    seen_ids.add(bid)
+                    found.append(btn)
     except Exception:
         pass
     return found
@@ -78,10 +136,11 @@ def _find_dialog_claim_buttons(driver) -> List[Any]:
 
 def _close_claim_dialog(driver, stop_event=None) -> None:
     try:
-        close_btns = driver.find_elements(
-            By.CSS_SELECTOR,
-            "[role='dialog'] button[aria-label='关闭'], [role='dialog'] button[aria-label='Close'], [role='dialog'] button",
+        close_selector = ", ".join(
+            f"{c} button[aria-label='关闭'], {c} button[aria-label='Close'], {c} button"
+            for c in _CLAIM_CONTAINER_SELECTOR.split(", ")
         )
+        close_btns = driver.find_elements(By.CSS_SELECTOR, close_selector)
         for btn in close_btns:
             try:
                 if not btn.is_displayed():
@@ -115,7 +174,9 @@ def claim_available_points(
     pending_pts = int(pre_claimable or 0)
     clicked_count = 0
     try:
-        if "rewards.bing.com/dashboard" not in (driver.current_url or "").lower():
+        # Always reload /dashboard when pre_claimable is None (post-task fresh check) or not on /dashboard,
+        # so stale pre-task DOM (e.g. after API-verified daily_set) never hides newly unlocked points.
+        if pre_claimable is None or "rewards.bing.com/dashboard" not in (driver.current_url or "").lower():
             driver.get(DASHBOARD_URL)
             wait_for_document_ready(driver, 15, stop_event=stop_event)
             if human_sleep(2.4, 3.6, stop_event):
@@ -144,30 +205,67 @@ def claim_available_points(
             logger.warn("未定位到【可领取/Claim】抽屉入口按钮，跳过本次领取。", "claim")
             return {"claimed": 0, "remaining": pending_pts, "clicked": 0}
 
-        if human_sleep(2.0, 3.0, stop_event):
+        if human_sleep(1.2, 2.0, stop_event):
             return {"claimed": 0, "remaining": pending_pts, "clicked": 0}
 
-        # Click all visible "领取积分" / "Claim" buttons strictly inside [role='dialog']
+        # Poll briefly for drawer/buttons to render; retry trigger via JS click if drawer didn't open
+        claim_btns = _find_dialog_claim_buttons(driver, exclude_el=trigger_btn)
+        if not claim_btns and not (stop_event and stop_event.is_set()):
+            for attempt in range(3):
+                if human_sleep(0.8, 1.2, stop_event):
+                    return {"claimed": 0, "remaining": pending_pts, "clicked": 0}
+                claim_btns = _find_dialog_claim_buttons(driver, exclude_el=trigger_btn)
+                if claim_btns:
+                    break
+                if attempt == 1:
+                    try:
+                        retry_trigger = _find_claim_drawer_trigger(driver) or trigger_btn
+                        if retry_trigger is not None:
+                            trigger_btn = retry_trigger
+                            driver.execute_script("arguments[0].click();", retry_trigger)
+                    except Exception:
+                        pass
+
+        # Click all visible "领取积分" / "Claim" buttons inside the opened drawer
+        clicked_sigs = set()
         for _ in range(8):
             if stop_event and stop_event.is_set():
                 break
-            claim_btns = _find_dialog_claim_buttons(driver)
+            claim_btns = _find_dialog_claim_buttons(driver, exclude_el=trigger_btn)
             if not claim_btns:
                 break
             progressed = False
+            stale_hit = False
             for btn in claim_btns:
                 if stop_event and stop_event.is_set():
                     break
-                if native_click(driver, btn, pause_range=(0.25, 0.6), js_fallback=True, stop_event=stop_event):
+                try:
+                    sig = (getattr(btn, "id", None), re.sub(r"\s+", " ", (getattr(btn, "text", "") or "")).strip())
+                except StaleElementReferenceException:
+                    stale_hit = True
+                    break
+                except Exception:
+                    continue
+                if sig in clicked_sigs:
+                    continue
+                try:
+                    ok = native_click(driver, btn, pause_range=(0.25, 0.6), js_fallback=True, stop_event=stop_event)
+                except StaleElementReferenceException:
+                    stale_hit = True
+                    break
+                except Exception:
+                    continue
+                if ok:
+                    clicked_sigs.add(sig)
                     clicked_count += 1
                     progressed = True
                     if human_sleep(0.8, 1.6, stop_event):
                         break
-            if not progressed or (stop_event and stop_event.is_set()):
+            if (not progressed and not stale_hit) or (stop_event and stop_event.is_set()):
                 break
-            # Re-check once in case dialog refreshed remaining items; avoid infinite loop on unchanged DOM
-            if clicked_count >= len(claim_btns):
-                break
+
+        if clicked_count == 0 and not (stop_event and stop_event.is_set()):
+            logger.warn("已打开领取入口但未找到可点击的【领取积分/Claim】按钮。", "claim")
 
         if stop_event and stop_event.is_set():
             logger.info("待领取积分操作已响应停止信号，安全退出。", "claim")

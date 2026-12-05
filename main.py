@@ -37,6 +37,129 @@ from app.ui.bridge import DesktopBridge
 from app.ui.tray import TrayManager, ensure_icon_files
 
 
+_GUI_MUTEX_NAME = "MicrosoftRewardsDesktopAppMutex"
+_SILENT_JOB_HANDLE = None
+
+
+def _is_gui_already_running() -> bool:
+    """Probe whether the desktop GUI instance holds the single-instance Win32 mutex."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenMutexW(SYNCHRONIZE, False, _GUI_MUTEX_NAME)
+        if handle:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _assign_kill_on_close_job():
+    """
+    Assign the current process to a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    so child Edge/WebDriver processes are automatically reaped if Task Scheduler hard-kills --silent-run.
+    """
+    global _SILENT_JOB_HANDLE
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok_set = kernel32.SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok_set:
+            kernel32.CloseHandle(job)
+            return None
+
+        ok_assign = kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+        if not ok_assign:
+            kernel32.CloseHandle(job)
+            return None
+
+        _SILENT_JOB_HANDLE = job
+        return job
+    except Exception:
+        return None
+
+
 def _acquire_gui_mutex():
     """Ensure only one desktop GUI instance runs at a time on Windows."""
     if sys.platform != "win32":
@@ -51,7 +174,7 @@ def _acquire_gui_mutex():
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
 
-        mutex = kernel32.CreateMutexW(None, False, "MicrosoftRewardsDesktopAppMutex")
+        mutex = kernel32.CreateMutexW(None, False, _GUI_MUTEX_NAME)
         last_err = ctypes.get_last_error()
         ERROR_ALREADY_EXISTS = 183
         if last_err == ERROR_ALREADY_EXISTS:
@@ -121,6 +244,11 @@ def launch_desktop_app(start_minimized: bool = False):
                 return
             shutdown_done["flag"] = True
         quitting.set()
+        # Signal orchestrator stop FIRST so scheduler_daemon.stop() never blocks 2s waiting on run_pipeline
+        try:
+            orchestrator.request_stop()
+        except Exception:
+            pass
         try:
             scheduler_daemon.cancel_active_cycle()
             scheduler_daemon.stop()
@@ -132,6 +260,10 @@ def launch_desktop_app(start_minimized: bool = False):
                 tray.stop()
             except Exception:
                 pass
+        try:
+            logger.close()
+        except Exception:
+            pass
 
     try:
         load_config()
@@ -152,11 +284,16 @@ def launch_desktop_app(start_minimized: bool = False):
             hidden=start_minimized,
         )
         bridge.set_window(window)
+        set_ui_visible = getattr(bridge, "set_ui_visible", lambda _v: None)
 
         def show_window():
             try:
                 window.show()
                 window.restore()
+            except Exception:
+                pass
+            try:
+                set_ui_visible(True)
             except Exception:
                 pass
 
@@ -172,12 +309,12 @@ def launch_desktop_app(start_minimized: bool = False):
         def quit_app():
             quitting.set()
             try:
-                scheduler_daemon.cancel_active_cycle()
-                scheduler_daemon.stop()
+                orchestrator.request_stop()
             except Exception:
                 pass
             try:
-                orchestrator.request_stop()
+                scheduler_daemon.cancel_active_cycle()
+                scheduler_daemon.stop()
             except Exception:
                 pass
             try:
@@ -192,18 +329,22 @@ def launch_desktop_app(start_minimized: bool = False):
                 cfg = load_config()
                 if (cfg.get("ui") or {}).get("minimize_to_tray", True):
                     try:
+                        set_ui_visible(False)
+                    except Exception:
+                        pass
+                    try:
                         window.hide()
                     except Exception:
                         pass
                     return False  # Cancel close -> minimize to tray
             quitting.set()
             try:
-                scheduler_daemon.cancel_active_cycle()
-                scheduler_daemon.stop()
+                orchestrator.request_stop()
             except Exception:
                 pass
             try:
-                orchestrator.request_stop()
+                scheduler_daemon.cancel_active_cycle()
+                scheduler_daemon.stop()
             except Exception:
                 pass
             if tray is not None:
@@ -216,6 +357,10 @@ def launch_desktop_app(start_minimized: bool = False):
         window.events.closing += on_closing
 
         def on_started():
+            try:
+                set_ui_visible(not start_minimized)
+            except Exception:
+                pass
             if tray is not None:
                 tray.start()
             scheduler_daemon.start()
@@ -246,22 +391,42 @@ def main():
         return
 
     if args.silent_run:
-        code = run_scheduled_cycle(force=args.force)
+        if not args.force and _is_gui_already_running():
+            logger.info("检测到桌面主程序已在运行，后台计划任务自动让位给内置调度器。", "scheduler")
+            logger.close()
+            sys.exit(0)
+        _assign_kill_on_close_job()
+        try:
+            code = run_scheduled_cycle(force=args.force)
+        finally:
+            _shutdown_orchestrator(timeout=5.0)
+            logger.close()
         sys.exit(code)
 
     if args.cli_login:
-        ok = orchestrator.login_account(args.cli_login)
+        try:
+            ok = orchestrator.login_account(args.cli_login)
+        finally:
+            logger.close()
         sys.exit(0 if ok else 1)
 
     if args.cli_inspect:
-        snap = orchestrator.inspect_account(args.cli_inspect, headless=None)
-        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        try:
+            snap = orchestrator.inspect_account(args.cli_inspect, headless=None)
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        finally:
+            _shutdown_orchestrator(timeout=5.0)
+            logger.close()
         sys.exit(0 if snap else 1)
 
     if args.cli_run:
         mods = [m.strip() for m in args.modules.split(",") if m.strip()] if args.modules else None
-        snap = orchestrator.run_pipeline(account_id=args.cli_run, modules=mods, silent=False)
-        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        try:
+            snap = orchestrator.run_pipeline(account_id=args.cli_run, modules=mods, silent=False)
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        finally:
+            _shutdown_orchestrator(timeout=5.0)
+            logger.close()
         sys.exit(0 if snap else 1)
 
     launch_desktop_app(start_minimized=args.tray)

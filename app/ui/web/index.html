@@ -215,7 +215,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-title">失败 / 冷却重试间隔 (分钟)</div>
-                <div class="setting-desc">触发搜索冷却或网络波动后的自动重试间隔 (15~240)</div>
+                <div class="setting-desc">每日最多自动执行 2 次（含 1 次失败补跑），触发冷却或异常后的重试间隔 (15~240)</div>
               </div>
               <div class="setting-control">
                 <input type="number" id="cfgRetryMin" class="input input-sm" min="15" max="240" step="1" />
@@ -269,27 +269,18 @@
           <!-- Card 3: Browser & API + Task Toggles -->
           <div class="panel">
             <div class="panel-header">
-              <h3>浏览器与接口</h3>
-              <span class="panel-subtitle">运行模式与自动化模块开关</span>
-            </div>
-            <div class="setting-row">
-              <div class="setting-info">
-                <div class="setting-title">API 优先零浏览器检测</div>
-                <div class="setting-desc">优先通过加密会话与 DAPI 直查状态，减少浏览器启动次数</div>
-              </div>
-              <div class="setting-control">
-                <label class="switch"><input type="checkbox" id="cfgApiFirstInspect" /><span class="slider"></span></label>
-              </div>
+              <h3>浏览器与任务模块</h3>
+              <span class="panel-subtitle">运行模式与自动化模块开关（任务获取固定无头静默不弹窗）</span>
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-title">自动化浏览器运行模式</div>
-                <div class="setting-desc">全流程保持单一指纹模式不中途切换，推荐后台无打扰窗口</div>
+                <div class="setting-desc">所有任务状态获取固定走无头模式绝不弹窗；默认全流程无窗口静默运行</div>
               </div>
               <div class="setting-control">
                 <select id="cfgEdgeMode" class="input select-md">
-                  <option value="background_window">后台无打扰窗口 (推荐)</option>
-                  <option value="headless">无窗口静默模式</option>
+                  <option value="headless">无窗口静默模式 (推荐，绝不弹窗)</option>
+                  <option value="background_window">后台无打扰窗口</option>
                   <option value="visible">前台可见窗口 (调试)</option>
                 </select>
               </div>
@@ -350,9 +341,15 @@
           </div>
         </div>
 
-        <div class="settings-save-bar">
-          <div class="settings-save-note">修改「基础调度」「防风控节奏」「浏览器与接口」后，请点击右侧按钮保存并同步计划任务。</div>
-          <button class="btn btn-primary" id="btnSaveSettings">保存计划与防风控参数</button>
+        <div class="settings-save-bar" id="settingsSaveBar">
+          <div class="settings-save-left">
+            <span class="badge badge-pending hidden" id="settingsDirtyBadge">有未保存修改</span>
+            <div class="settings-save-note">修改「基础调度」「防风控节奏」「浏览器与任务模块」后，请点击右侧按钮保存并同步计划任务。</div>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-ghost hidden" id="btnResetSettings">撤销修改</button>
+            <button class="btn btn-primary" id="btnSaveSettings">保存计划与防风控参数</button>
+          </div>
         </div>
       </section>
 

@@ -17,6 +17,24 @@ from typing import Any, Callable, Deque, Dict, List, Optional
 from app.config import LOGS_DIR
 
 
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """
+    Windows-safe RotatingFileHandler: if another process holds the log file open
+    during rotation (WinError 32 / PermissionError), skip rollover gracefully and
+    reopen the active file for append so file logging never permanently halts.
+    """
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            if not self.delay and self.stream is None:
+                try:
+                    self.stream = self._open()
+                except Exception:
+                    self.stream = None
+
+
 class AppLogger:
     def __init__(
         self,
@@ -51,7 +69,7 @@ class AppLogger:
                 except Exception:
                     pass
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(
+            handler = _SafeRotatingFileHandler(
                 str(target_path),
                 maxBytes=self._max_bytes,
                 backupCount=self._backup_count,
@@ -62,6 +80,18 @@ class AppLogger:
             self._file_handler = handler
             self._file_handler_path = target_path
         return self._file_handler
+
+    def set_log_file(self, path: Path) -> None:
+        with self._io_lock:
+            self._log_file = Path(path)
+            if self._file_handler is not None and self._file_handler_path != self._log_file:
+                try:
+                    self._file_handler.flush()
+                    self._file_handler.close()
+                except Exception:
+                    pass
+                self._file_handler = None
+                self._file_handler_path = None
 
     def _write_file_line(self, line: str):
         with self._io_lock:

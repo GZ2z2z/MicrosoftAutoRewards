@@ -85,26 +85,60 @@ class TrayManager:
         self._on_run_all = on_run_all
         self._on_quit = on_quit
         self._lock = threading.Lock()
+        self._stopped = threading.Event()
         self._icon = None
         self._thread: Optional[threading.Thread] = None
+
+    def _safe_invoke(self, fn: Callable[[], None], label: str, offload: bool = False) -> None:
+        def _runner():
+            try:
+                fn()
+            except Exception as e:
+                logger.warn(f"系统托盘回调异常 ({label}): {e}", "ui")
+
+        if offload:
+            threading.Thread(target=_runner, name=f"TrayAction-{label}", daemon=True).start()
+        else:
+            _runner()
+
+    def _run_icon(self, icon) -> None:
+        if self._stopped.is_set():
+            return
+        try:
+            def _setup(ic):
+                if self._stopped.is_set():
+                    try:
+                        ic.stop()
+                    except Exception:
+                        pass
+                    return
+                ic.visible = True
+
+            icon.run(setup=_setup)
+        except Exception as e:
+            logger.warn(f"系统托盘消息循环异常退出: {e}", "ui")
 
     def start(self):
         with self._lock:
             if self._icon is not None:
                 return
+            self._stopped.clear()
             try:
                 import pystray
                 from pystray import MenuItem as Item
 
                 img = create_app_icon_image(64)
                 menu = pystray.Menu(
-                    Item("打开主界面", lambda icon, item: self._on_show(), default=True),
-                    Item("立即执行全套打卡", lambda icon, item: self._on_run_all()),
+                    Item("打开主界面", lambda icon, item: self._safe_invoke(self._on_show, "show"), default=True),
+                    Item(
+                        "立即执行全套打卡",
+                        lambda icon, item: self._safe_invoke(self._on_run_all, "run_all", offload=True),
+                    ),
                     pystray.Menu.SEPARATOR,
                     Item("退出程序", lambda icon, item: self._quit_clicked()),
                 )
                 icon = pystray.Icon("MicrosoftRewardsDesktop", img, "Microsoft Rewards 桌面助手", menu)
-                thread = threading.Thread(target=icon.run, name="TrayIcon", daemon=True)
+                thread = threading.Thread(target=self._run_icon, args=(icon,), name="TrayIcon", daemon=True)
                 self._icon = icon
                 self._thread = thread
                 thread.start()
@@ -113,15 +147,22 @@ class TrayManager:
 
     def _quit_clicked(self):
         self.stop()
-        self._on_quit()
+        self._safe_invoke(self._on_quit, "quit", offload=True)
 
     def stop(self):
         with self._lock:
+            self._stopped.set()
             icon = self._icon
+            thread = self._thread
             self._icon = None
             self._thread = None
         if icon is not None:
             try:
                 icon.stop()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=2.0)
             except Exception:
                 pass

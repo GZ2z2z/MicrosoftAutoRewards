@@ -137,6 +137,25 @@ def get_or_create_mobile_device_profile(account: Optional[Dict[str, Any]]) -> Di
     return profile
 
 
+def _persist_mobile_device_country(
+    account: Optional[Dict[str, Any]],
+    device_profile: Dict[str, str],
+    country: str,
+) -> None:
+    """Persist discovered authoritative Rewards country into mobile_device.json to avoid mismatched headers."""
+    c_low = (country or "").strip().lower()
+    if not c_low or device_profile.get("country") == c_low:
+        return
+    device_profile["country"] = c_low
+    if not account:
+        return
+    try:
+        dev_file = get_mobile_device_file(account)
+        atomic_write_json(dev_file, device_profile)
+    except Exception:
+        pass
+
+
 def _build_oauth_headers(device_profile: Dict[str, str], country: str = "cn") -> Dict[str, str]:
     return {
         "User-Agent": device_profile["user_agent"],
@@ -604,19 +623,25 @@ def fetch_dapi_summary(account: Dict[str, Any], stop_event=None) -> Optional[Dic
         return None
 
     device_profile = get_or_create_mobile_device_profile(account)
-    session = create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
+    initial_country = str(device_profile.get("country") or "cn").strip().lower() or "cn"
+    session = create_http_session(
+        impersonate="chrome",
+        headers=_build_oauth_headers(device_profile, country=initial_country),
+    )
     try:
         token, me_data = _fetch_dapi_me_with_refresh(
             driver=None,
             account=account,
             device_profile=device_profile,
-            country="cn",
+            country=initial_country,
             stop_event=stop_event,
             session=session,
         )
         if not token or not me_data:
             return None
-        return _parse_dapi_me_summary(me_data, oauth_ready=True)
+        summary = _parse_dapi_me_summary(me_data, oauth_ready=True)
+        _persist_mobile_device_country(account, device_profile, summary.get("country", ""))
+        return summary
     finally:
         try:
             session.close()
@@ -697,17 +722,21 @@ def _run_read_to_earn_http(
     session=None,
     read_delay_min: Optional[float] = None,
     read_delay_max: Optional[float] = None,
+    driver=None,
+    account: Optional[Dict[str, Any]] = None,
+    device_profile: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, int]:
     """
     Execute Read-to-Earn promotions via pure HTTP with human-like randomized delays
-    (default 18-42s), stop_event cancellation, and immediate stop on p == 0 or completion.
+    (default 18-42s), stop_event cancellation, mid-loop 401 refresh, and immediate stop on p == 0 or completion.
     Returns (checked_ok, articles_posted).
     """
     checked = True
     articles_posted = 0
     d_min, d_max = _resolve_read_delays(read_delay_min, read_delay_max)
     own_session = session is None
-    sess = session or create_http_session(impersonate="chrome", headers=headers)
+    cur_headers = dict(headers)
+    sess = session or create_http_session(impersonate="chrome", headers=cur_headers)
     try:
         promos = resp_obj.get("promotions") or []
         for p in promos:
@@ -738,26 +767,49 @@ def _run_read_to_earn_http(
             )
             for idx in range(remaining_articles):
                 if stop_event and stop_event.is_set():
+                    checked = False
                     break
                 if idx > 0:
                     delay = random.uniform(d_min, d_max)
                     if not _interruptible_sleep(delay, stop_event):
+                        checked = False
                         break
 
+                article_payload = {
+                    "amount": 1,
+                    "country": country,
+                    "id": str(uuid.uuid4()),
+                    "type": 101,
+                    "attributes": {"offerid": offer_id},
+                }
                 r_art = sess.post(
                     DAPI_ACTIVITIES,
-                    headers=headers,
-                    json={
-                        "amount": 1,
-                        "country": country,
-                        "id": str(uuid.uuid4()),
-                        "type": 101,
-                        "attributes": {"offerid": offer_id},
-                    },
+                    headers=cur_headers,
+                    json=article_payload,
                     timeout=15,
                 )
+                if r_art.status_code == 401 and account and device_profile and not (stop_event and stop_event.is_set()):
+                    logger.info(f"阅读任务 ({offer_id}) 返回 401，正在刷新 OAuth Token 后重试...", "mobile")
+                    new_tok = ensure_access_token(
+                        driver,
+                        account,
+                        force_refresh=True,
+                        device_profile=device_profile,
+                        stop_event=stop_event,
+                        session=sess,
+                    )
+                    if new_tok:
+                        cur_headers = _build_mobile_headers(new_tok, device_profile, country=country)
+                        r_art = sess.post(
+                            DAPI_ACTIVITIES,
+                            headers=cur_headers,
+                            json=article_payload,
+                            timeout=15,
+                        )
+
                 if r_art.status_code not in (200, 201):
                     logger.warn(f"阅读任务 ({offer_id}) 返回状态 {r_art.status_code}，停止循环。", "mobile")
+                    checked = False
                     break
 
                 articles_posted += 1
@@ -817,14 +869,18 @@ def run_mobile_checkin(
 
     logger.info("正在检查【移动应用每日签到】状态 (DAPI 轻量化模式)...", "mobile")
     device_profile = get_or_create_mobile_device_profile(account)
-    session = create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
+    initial_country = str(device_profile.get("country") or "cn").strip().lower() or "cn"
+    session = create_http_session(
+        impersonate="chrome",
+        headers=_build_oauth_headers(device_profile, country=initial_country),
+    )
 
     try:
         token, me_data = _fetch_dapi_me_with_refresh(
             driver=driver,
             account=account,
             device_profile=device_profile,
-            country="cn",
+            country=initial_country,
             stop_event=stop_event,
             session=session,
         )
@@ -857,6 +913,7 @@ def run_mobile_checkin(
         summary_before = _parse_dapi_me_summary(me_data, oauth_ready=True)
         resp_obj = summary_before["raw"]
         country = summary_before["country"]
+        _persist_mobile_device_country(account, device_profile, country)
         headers = _build_mobile_headers(token, device_profile, country=country)
 
         # Already completed check (from /dapi/me or pre_tile)
@@ -875,6 +932,9 @@ def run_mobile_checkin(
                     session=session,
                     read_delay_min=read_delay_min,
                     read_delay_max=read_delay_max,
+                    driver=driver,
+                    account=account,
+                    device_profile=device_profile,
                 )
 
             final_summary = summary_before
@@ -890,7 +950,7 @@ def run_mobile_checkin(
             return {
                 "available": True,
                 "completed": True,
-                "skipped": True,
+                "skipped": (read_posted == 0),
                 "current": max(1, final_summary["checkin_current"]),
                 "target": final_summary["checkin_target"],
                 "streak_days": final_summary["checkin_streak"],
@@ -916,6 +976,9 @@ def run_mobile_checkin(
                     session=session,
                     read_delay_min=read_delay_min,
                     read_delay_max=read_delay_max,
+                    driver=driver,
+                    account=account,
+                    device_profile=device_profile,
                 )
             return {
                 "available": False,
@@ -997,6 +1060,9 @@ def run_mobile_checkin(
                 session=session,
                 read_delay_min=read_delay_min,
                 read_delay_max=read_delay_max,
+                driver=driver,
+                account=account,
+                device_profile=device_profile,
             )
 
         # Verify daily check-in and Read-to-Earn purely via /dapi/me (zero browser reloads!)
@@ -1030,6 +1096,7 @@ def run_mobile_checkin(
             or heartbeat_p > 0
         )
 
+        error_code: Optional[str] = None
         if sapphire_done_today:
             logger.success(
                 f"移动应用每日签到 DAPI 核验成功 (区域={country}, 连续={summary_after['checkin_streak']} 天, "
@@ -1037,15 +1104,22 @@ def run_mobile_checkin(
                 "mobile",
             )
             geo_blocked = False
-        else:
+        elif checkin_ok:
             geo_blocked = True
             logger.warn(
                 f"DAPI 签到请求已提交但今日记录未更新（账户区域 [{country}] 可能与当前网络区域尚未同步）；"
                 "为防风控不进行跨区探测，已安全跳过。",
                 "mobile",
             )
+        else:
+            geo_blocked = False
+            error_code = "dapi_checkin_failed"
+            logger.warn(
+                f"DAPI 签到请求未成功送达（网络或服务临时异常），保留当日重试机会。",
+                "mobile",
+            )
 
-        return {
+        res_payload: Dict[str, Any] = {
             "available": True,
             "completed": sapphire_done_today,
             "current": 1 if sapphire_done_today else 0,
@@ -1059,6 +1133,9 @@ def run_mobile_checkin(
             "geo_blocked": geo_blocked,
             "country": country,
         }
+        if error_code:
+            res_payload["error"] = error_code
+        return res_payload
     finally:
         try:
             session.close()

@@ -503,23 +503,30 @@ def _http_get_text(url: str, locale: str = "zh-cn", timeout: float = 3.5) -> str
     if (locale or "").lower().startswith("en"):
         headers["Accept-Language"] = "en-US,en;q=0.9"
 
-    # Prefer shared stealth HTTP session when available
+    # Prefer shared stealth HTTP session when available; ONLY fall back to urllib on ImportError,
+    # never on network/timeout errors (which would double blocking latency on unreachable endpoints).
+    create_http_session = None
     try:
-        from app.engine.rewards_api import create_http_session  # type: ignore
+        from app.engine.rewards_api import create_http_session as _chs  # type: ignore
 
+        create_http_session = _chs
+    except ImportError:
+        create_http_session = None
+
+    if create_http_session is not None:
         sess = create_http_session(headers=headers)
         try:
             resp = sess.get(url, timeout=timeout)
             if getattr(resp, "status_code", 0) == 200:
                 return resp.text or ""
             return ""
+        except Exception:
+            return ""
         finally:
             try:
                 sess.close()
             except Exception:
                 pass
-    except Exception:
-        pass
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -551,11 +558,14 @@ def _clean_query_candidate(text: str, is_zh: bool) -> str:
     return q
 
 
-def fetch_trending_keywords(locale: str = "zh-cn", timeout: float = 3.5) -> List[str]:
+def fetch_trending_keywords(locale: str = "zh-cn", timeout: float = 3.5, stop_event=None) -> List[str]:
     """
     Fetch fresh daily trending topics / autosuggest phrases from public Bing endpoints
-    with realistic Edge headers and short timeout. Gracefully returns [] on any failure.
+    with realistic Edge headers and short timeout. Gracefully returns [] on any failure
+    and caches empty failures for the day so offline environments don't re-block per batch.
     """
+    if stop_event and stop_event.is_set():
+        return []
     loc = (locale or "zh-cn").strip().lower()
     is_zh = not loc.startswith("en")
     today_key = (loc, date.today().isoformat())
@@ -580,20 +590,23 @@ def fetch_trending_keywords(locale: str = "zh-cn", timeout: float = 3.5) -> List
         if is_zh
         else "https://www.bing.com/news/search?format=rss&mkt=en-US"
     )
-    try:
-        xml_text = _http_get_text(rss_url, locale=loc, timeout=timeout)
-        if xml_text:
-            root = ET.fromstring(xml_text)
-            for item in root.findall(".//item/title"):
-                if item.text:
-                    _add(item.text)
-    except Exception:
-        pass
+    if not (stop_event and stop_event.is_set()):
+        try:
+            xml_text = _http_get_text(rss_url, locale=loc, timeout=timeout)
+            if xml_text:
+                root = ET.fromstring(xml_text)
+                for item in root.findall(".//item/title"):
+                    if item.text:
+                        _add(item.text)
+        except Exception:
+            pass
 
     # 2. Public Bing Autosuggest with 2 random everyday seeds
     seeds = random.sample(_ZH_SEEDS if is_zh else _EN_SEEDS, 2)
     mkt = "zh-CN" if is_zh else "en-US"
     for seed in seeds:
+        if stop_event and stop_event.is_set():
+            return []
         try:
             url = (
                 f"https://api.bing.com/osjson.aspx?"
@@ -609,9 +622,13 @@ def fetch_trending_keywords(locale: str = "zh-cn", timeout: float = 3.5) -> List
         except Exception:
             continue
 
+    if stop_event and stop_event.is_set():
+        return []
+
     if results:
         random.shuffle(results)
-        _TRENDING_CACHE[today_key] = list(results)
+    # Cache both populated and empty results for today so unreachable endpoints don't stall every mini-batch
+    _TRENDING_CACHE[today_key] = list(results)
     return results
 
 
@@ -648,6 +665,7 @@ def get_search_keywords(
     locale: str = "zh-cn",
     used_file: Optional[Path] = None,
     fetch_trending: bool = True,
+    stop_event=None,
 ) -> List[str]:
     """
     Return `count` natural, non-repeating search keywords for `account_id` matching `locale`,
@@ -655,7 +673,7 @@ def get_search_keywords(
     excluding any queries used within the past 30 days and atomically updating history.
     """
     target_count = max(0, int(count))
-    if target_count == 0:
+    if target_count == 0 or (stop_event and stop_event.is_set()):
         return []
 
     loc = (locale or "zh-cn").strip().lower()
@@ -663,9 +681,9 @@ def get_search_keywords(
     base_pool = list(SEARCH_KEYWORDS_ZH if is_zh else SEARCH_KEYWORDS_EN)
 
     trending: List[str] = []
-    if fetch_trending:
+    if fetch_trending and not (stop_event and stop_event.is_set()):
         try:
-            trending = fetch_trending_keywords(locale=loc, timeout=3.5)
+            trending = fetch_trending_keywords(locale=loc, timeout=3.5, stop_event=stop_event)
         except Exception:
             trending = []
 

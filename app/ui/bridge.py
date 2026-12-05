@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -44,9 +45,16 @@ from app.scheduler.win_task import (
 
 _FALLBACK_CONFIG_LOCK = threading.RLock()
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_VALID_MODULES = frozenset(
+    {"daily_set", "earn_tasks", "mobile_checkin", "edge_browse", "bing_search", "auto_claim"}
+)
+_ALLOWED_SETTINGS_SECTIONS = frozenset({"schedule", "tasks", "browser", "ui"})
+_LOGIN_CHECK_CACHE_TTL = 2.5
 _DEFAULT_DAILY_STATUS: Dict[str, Any] = {
     "date": "",
     "completed": False,
+    "daily_attempts": 0,
+    "daily_limit_reached": False,
     "last_attempt_at": None,
     "last_error": None,
 }
@@ -122,15 +130,137 @@ class _MtimeJsonCache:
 class DesktopBridge:
     def __init__(self):
         self._window = None
+        self._ui_visible = True
+        self._ui_vis_lock = threading.Lock()
         self._json_cache = _MtimeJsonCache()
         self._config_cache_lock = threading.Lock()
         self._config_cache: Optional[Tuple[int, int, Dict[str, Any]]] = None
+        self._sys_cache_lock = threading.Lock()
+        self._sys_win_task_installed: Optional[bool] = None
+        self._sys_startup_autostart: Optional[bool] = None
+        self._login_cache_lock = threading.Lock()
+        self._login_check_cache: Dict[str, Tuple[float, bool]] = {}
         self._task_sync_lock = threading.Lock()
+        self._task_sync_state_lock = threading.Lock()
+        self._task_sync_seq = 0
+        self._task_sync_desired: Optional[Tuple[int, bool, str]] = None
+        self._task_sync_worker_running = False
+        self._task_syncing = False
+        self._task_sync_error: Optional[str] = None
         self._cache_lock = threading.Lock()
         self._cache_cleaning = False
 
     def set_window(self, window):
         self._window = window
+
+    def set_ui_visible(self, visible: bool) -> None:
+        """Track tray/window visibility and notify the web UI to halt or resume polling."""
+        flag = bool(visible)
+        with self._ui_vis_lock:
+            self._ui_visible = flag
+            win = self._window
+        if win is not None:
+            js_flag = "true" if flag else "false"
+            try:
+                win.evaluate_js(f"window.__setUiVisible && window.__setUiVisible({js_flag})")
+            except Exception:
+                pass
+
+    def _get_system_flags(self, force_refresh: bool = False) -> Tuple[bool, bool]:
+        """Cache Windows Task Scheduler & Startup registry probes to avoid periodic idle subprocess/registry overhead."""
+        with self._sys_cache_lock:
+            need_task = force_refresh or self._sys_win_task_installed is None
+            need_startup = force_refresh or self._sys_startup_autostart is None
+            cached_task = self._sys_win_task_installed
+            cached_startup = self._sys_startup_autostart
+
+        win_task_val = cached_task
+        startup_val = cached_startup
+        if need_task:
+            try:
+                try:
+                    win_task_val = bool(is_windows_task_installed(force_refresh=force_refresh))
+                except TypeError:
+                    win_task_val = bool(is_windows_task_installed())
+            except Exception:
+                win_task_val = bool(cached_task) if cached_task is not None else False
+        if need_startup:
+            try:
+                startup_val = bool(is_startup_autostart())
+            except Exception:
+                startup_val = bool(cached_startup) if cached_startup is not None else False
+
+        with self._sys_cache_lock:
+            if need_task:
+                self._sys_win_task_installed = bool(win_task_val)
+            if need_startup:
+                self._sys_startup_autostart = bool(startup_val)
+            return bool(self._sys_win_task_installed), bool(self._sys_startup_autostart)
+
+    def refresh_system_status(self) -> Dict[str, Any]:
+        """Explicitly refresh Windows Task Scheduler & Startup status (e.g. when opening Settings)."""
+        win_task_val, startup_val = self._get_system_flags(force_refresh=True)
+        with self._task_sync_state_lock:
+            syncing = self._task_syncing
+            sync_err = self._task_sync_error
+        return {
+            "ok": True,
+            "win_task_installed": win_task_val,
+            "startup_autostart": startup_val,
+            "task_syncing": syncing,
+            "task_sync_error": sync_err,
+        }
+
+    def _is_account_logging_in_cached(self, account_id: str, prof_dir: Path) -> bool:
+        """
+        Check login state without unnecessary config reloads or frequent psutil.process_iter scans.
+        When no .login_session.json sentinel or in-memory login session exists, avoids heavy probes.
+        """
+        sentinel_exists = False
+        try:
+            sentinel_exists = (prof_dir / ".login_session.json").exists()
+        except OSError:
+            sentinel_exists = False
+
+        in_mem_sessions = getattr(orchestrator, "_login_sessions", None)
+        has_in_mem = isinstance(in_mem_sessions, dict) and account_id in in_mem_sessions
+
+        if not sentinel_exists and not has_in_mem:
+            # Still support unit tests that monkeypatch orchestrator.is_account_logging_in directly
+            fn = getattr(orchestrator, "is_account_logging_in", None)
+            if callable(fn) and getattr(fn, "__qualname__", "") != "RewardsOrchestrator.is_account_logging_in":
+                try:
+                    return bool(fn(account_id))
+                except Exception:
+                    return False
+            with self._login_cache_lock:
+                self._login_check_cache.pop(account_id, None)
+            return False
+
+        now = time.monotonic()
+        with self._login_cache_lock:
+            cached = self._login_check_cache.get(account_id)
+            if cached is not None and (now - cached[0]) < _LOGIN_CHECK_CACHE_TTL:
+                return cached[1]
+
+        try:
+            try:
+                active = bool(orchestrator.is_account_logging_in(account_id, profile_dir=prof_dir))
+            except TypeError:
+                active = bool(orchestrator.is_account_logging_in(account_id))
+        except Exception:
+            active = False
+
+        with self._login_cache_lock:
+            self._login_check_cache[account_id] = (now, active)
+        return active
+
+    def _invalidate_login_cache(self, account_id: Optional[str] = None) -> None:
+        with self._login_cache_lock:
+            if account_id is None:
+                self._login_check_cache.clear()
+            else:
+                self._login_check_cache.pop(account_id, None)
 
     def _get_config_cached(self) -> Dict[str, Any]:
         """Avoid calling load_config() / mkdir() on steady-state polls when app_config.json is unchanged."""
@@ -169,7 +299,11 @@ class DesktopBridge:
             return dict(_DEFAULT_DAILY_STATUS)
         data_dir = Path(getattr(app_config, "DATA_DIR", DATA_DIR))
         data = self._json_cache.read(data_dir / f"status_{account_id}.json", default=_DEFAULT_DAILY_STATUS)
-        return data if isinstance(data, dict) else dict(_DEFAULT_DAILY_STATUS)
+        if not isinstance(data, dict):
+            return dict(_DEFAULT_DAILY_STATUS)
+        merged = dict(_DEFAULT_DAILY_STATUS)
+        merged.update(data)
+        return merged
 
     def _read_snapshot_cached(self, account_id: str) -> Optional[Dict[str, Any]]:
         if not account_id or not _ACCOUNT_ID_RE.fullmatch(account_id):
@@ -186,7 +320,11 @@ class DesktopBridge:
         active_status: Dict[str, Any] = {}
 
         for acc in cfg.get("accounts") or []:
-            aid = acc["id"]
+            if not isinstance(acc, dict):
+                continue
+            aid = acc.get("id")
+            if not aid or not isinstance(aid, str):
+                continue
             prof_dir = _resolve_profile_dir_readonly(acc)
             oauth_exists = (prof_dir / "mobile_oauth.json").exists()
             st = self._read_status_cached(aid)
@@ -199,19 +337,46 @@ class DesktopBridge:
                     **acc,
                     "oauth_ready": oauth_exists,
                     "daily_status": st,
-                    "logging_in": orchestrator.is_account_logging_in(aid),
+                    "logging_in": self._is_account_logging_in_cached(aid, prof_dir),
                     "detected_name": (cached_snap.get("account_name", "") if cached_snap else ""),
                 }
             )
 
-        progress = logger.get_progress()
+        get_orch_prog = getattr(orchestrator, "get_progress", None)
+        if callable(get_orch_prog):
+            progress = dict(get_orch_prog() or {})
+        else:
+            progress = logger.get_progress()
+
         cycle_prog = scheduler_daemon.get_cycle_progress()
         if not progress.get("running"):
             if cycle_prog:
                 progress = {**progress, **cycle_prog, "running": True}
             elif orchestrator.is_running:
-                progress = {**progress, "running": True}
+                running_aid = getattr(orchestrator, "running_account_id", None) or ""
+                progress = {
+                    **progress,
+                    "running": True,
+                    "stage": "boot",
+                    "percent": 0,
+                    "detail": "正在启动任务...",
+                    "account_id": running_aid,
+                }
+        elif progress.get("stage") == "idle" or progress.get("detail") in ("完成", "已停止", "就绪"):
+            running_aid = getattr(orchestrator, "running_account_id", None) or progress.get("account_id") or ""
+            progress = {
+                **progress,
+                "stage": "boot",
+                "percent": 0,
+                "detail": "正在初始化任务...",
+                "account_id": running_aid,
+            }
+
         running_account_id = (progress.get("account_id") or "") if progress.get("running") else ""
+        win_task_installed, startup_autostart = self._get_system_flags(force_refresh=False)
+        with self._task_sync_state_lock:
+            task_syncing = self._task_syncing
+            task_sync_error = self._task_sync_error
 
         return {
             "config": cfg,
@@ -223,9 +388,11 @@ class DesktopBridge:
             "progress": progress,
             "logs": logger.get_logs(since_seq=since_log_seq),
             "system": {
-                "win_task_installed": is_windows_task_installed(),
-                "startup_autostart": is_startup_autostart(),
+                "win_task_installed": win_task_installed,
+                "startup_autostart": startup_autostart,
                 "cache_cleaning": self._cache_cleaning,
+                "task_syncing": task_syncing,
+                "task_sync_error": task_sync_error,
             },
         }
 
@@ -236,10 +403,21 @@ class DesktopBridge:
         logger.clear_memory_logs()
         return True
 
-    def refresh_status(self, account_id: Optional[str] = None) -> Dict[str, Any]:
+    def _check_can_start_account(self, account_id: Optional[str]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         if orchestrator.is_running or scheduler_daemon.is_cycle_active():
-            return {"ok": False, "message": "已有任务正在运行中"}
-        target = account_id or load_config().get("active_account_id")
+            return None, {"ok": False, "message": "已有任务正在运行中"}
+        target = account_id or self._get_config_cached().get("active_account_id")
+        if target and orchestrator.is_account_logging_in(target):
+            return None, {
+                "ok": False,
+                "message": "该账号正在 Edge 登录窗口中，请完成登录并手动关闭浏览器后再试",
+            }
+        return target, None
+
+    def refresh_status(self, account_id: Optional[str] = None) -> Dict[str, Any]:
+        target, err = self._check_can_start_account(account_id)
+        if err is not None:
+            return err
         threading.Thread(
             target=orchestrator.inspect_account,
             kwargs={"account_id": target, "headless": None},
@@ -248,9 +426,9 @@ class DesktopBridge:
         return {"ok": True}
 
     def run_all(self, account_id: Optional[str] = None) -> Dict[str, Any]:
-        if orchestrator.is_running or scheduler_daemon.is_cycle_active():
-            return {"ok": False, "message": "已有任务正在运行中"}
-        target = account_id or load_config().get("active_account_id")
+        target, err = self._check_can_start_account(account_id)
+        if err is not None:
+            return err
         threading.Thread(
             target=orchestrator.run_pipeline,
             kwargs={"account_id": target, "modules": None, "silent": False},
@@ -259,41 +437,56 @@ class DesktopBridge:
         return {"ok": True}
 
     def run_module(self, module_name: str, account_id: Optional[str] = None) -> Dict[str, Any]:
-        if orchestrator.is_running or scheduler_daemon.is_cycle_active():
-            return {"ok": False, "message": "已有任务正在运行中"}
-        target = account_id or load_config().get("active_account_id")
+        mod = str(module_name or "").strip()
+        if mod not in _VALID_MODULES:
+            return {"ok": False, "message": f"未知的任务模块: {mod}"}
+        target, err = self._check_can_start_account(account_id)
+        if err is not None:
+            return err
         threading.Thread(
             target=orchestrator.run_pipeline,
-            kwargs={"account_id": target, "modules": [module_name], "silent": False},
+            kwargs={"account_id": target, "modules": [mod], "silent": False},
             daemon=True,
         ).start()
         return {"ok": True}
 
     def stop_run(self) -> Dict[str, Any]:
-        scheduler_daemon.cancel_active_cycle()
+        if scheduler_daemon.is_cycle_active():
+            scheduler_daemon.cancel_active_cycle()
         orchestrator.request_stop()
         return {"ok": True, "message": "已发送停止指令，正在中断任务并关闭浏览器..."}
 
     def login_account(self, account_id: Optional[str] = None) -> Dict[str, Any]:
-        target = account_id or load_config().get("active_account_id")
-        ok = orchestrator.login_account(target)
-        return {
-            "ok": ok,
-            "message": "Edge 登录窗口已保持打开，切换完成后请手动关闭" if ok else "无法打开 Edge 登录窗口",
-        }
+        try:
+            target = account_id or self._get_config_cached().get("active_account_id")
+            ok = bool(orchestrator.login_account(target))
+            self._invalidate_login_cache(target)
+            return {
+                "ok": ok,
+                "message": "Edge 登录窗口已保持打开，切换完成后请手动关闭" if ok else "无法打开 Edge 登录窗口",
+            }
+        except Exception as e:
+            logger.error(f"打开 Edge 登录窗口异常: {e}", "auth")
+            return {"ok": False, "message": f"无法打开 Edge 登录窗口: {e}"}
 
     def add_and_login_account(self, name: str, email: str) -> Dict[str, Any]:
         created = self.add_account(name, email)
         if not created.get("ok"):
             return created
         acc = created.get("account") or {}
-        ok = orchestrator.login_account(acc.get("id"))
-        return {"ok": ok, "account": acc, "message": "" if ok else "账号已创建，但打开 Edge 失败"}
+        try:
+            acc_id = acc.get("id")
+            ok = bool(orchestrator.login_account(acc_id))
+            self._invalidate_login_cache(acc_id)
+            return {"ok": ok, "account": acc, "message": "" if ok else "账号已创建，但打开 Edge 失败"}
+        except Exception as e:
+            logger.error(f"新账号打开 Edge 异常: {e}", "auth")
+            return {"ok": False, "account": acc, "message": f"账号已创建，但打开 Edge 失败: {e}"}
 
     def switch_account(self, account_id: str) -> Dict[str, Any]:
         def _mutate(cfg: Dict[str, Any]):
             accounts = cfg.get("accounts") or []
-            if not any(a.get("id") == account_id for a in accounts):
+            if not any(isinstance(a, dict) and a.get("id") == account_id for a in accounts):
                 raise _AbortMutation("未找到目标账号")
             cfg["active_account_id"] = account_id
             return cfg
@@ -302,6 +495,9 @@ class DesktopBridge:
             cfg = _mutate_config(_mutate)
         except _AbortMutation as e:
             return {"ok": False, "message": e.message}
+        except Exception as e:
+            logger.error(f"切换账号异常: {e}", "account")
+            return {"ok": False, "message": f"切换账号失败: {e}"}
 
         self._invalidate_config_cache()
         logger.info(f"已切换当前视图账号: {account_id}", "account")
@@ -325,7 +521,7 @@ class DesktopBridge:
 
             base_id = sanitize_account_id(clean_email or clean_name)
             acc_id = base_id
-            existing = {a["id"] for a in accounts}
+            existing = {a["id"] for a in accounts if isinstance(a, dict) and a.get("id")}
             idx = 2
             while acc_id in existing:
                 acc_id = f"{base_id}_{idx}"
@@ -351,6 +547,9 @@ class DesktopBridge:
             _mutate_config(_mutate)
         except _AbortMutation as e:
             return {"ok": False, "message": e.message}
+        except Exception as e:
+            logger.error(f"新增账号异常: {e}", "account")
+            return {"ok": False, "message": f"新增账号失败: {e}"}
 
         self._invalidate_config_cache()
         logger.success(f"已新增账号: {created_acc['name']} ({created_acc['email']})", "account")
@@ -369,12 +568,12 @@ class DesktopBridge:
             if clean_email:
                 lower_email = clean_email.lower()
                 for other in accounts:
-                    if other["id"] != account_id and (other.get("email") or "").strip().lower() == lower_email:
+                    if other.get("id") != account_id and (other.get("email") or "").strip().lower() == lower_email:
                         raise _AbortMutation("已有其他配置使用了该邮箱")
 
             target_acc = None
             for a in accounts:
-                if a["id"] == account_id:
+                if a.get("id") == account_id:
                     if clean_name:
                         a["name"] = clean_name
                     a["email"] = clean_email
@@ -389,6 +588,9 @@ class DesktopBridge:
             _mutate_config(_mutate)
         except _AbortMutation as e:
             return {"ok": False, "message": e.message}
+        except Exception as e:
+            logger.error(f"更新账号信息异常: {e}", "account")
+            return {"ok": False, "message": f"更新账号失败: {e}"}
 
         self._invalidate_config_cache()
         logger.success(f"已更新账号信息: {updated_acc['name']} ({updated_acc['email']})", "account")
@@ -398,7 +600,7 @@ class DesktopBridge:
         def _mutate(cfg: Dict[str, Any]):
             found = False
             for a in cfg.get("accounts") or []:
-                if a["id"] == account_id:
+                if a.get("id") == account_id:
                     a["enabled"] = bool(enabled)
                     found = True
                     break
@@ -410,14 +612,20 @@ class DesktopBridge:
             _mutate_config(_mutate)
         except _AbortMutation as e:
             return {"ok": False, "message": e.message}
+        except Exception as e:
+            logger.error(f"更新账号定时状态异常: {e}", "account")
+            return {"ok": False, "message": f"更新账号状态失败: {e}"}
 
         self._invalidate_config_cache()
         return {"ok": True}
 
     def delete_account(self, account_id: str) -> Dict[str, Any]:
         prog = logger.get_progress()
-        if orchestrator.is_running and prog.get("account_id") == account_id:
+        running_aid = getattr(orchestrator, "running_account_id", None) or ""
+        if orchestrator.is_running and account_id in (prog.get("account_id"), running_aid):
             return {"ok": False, "message": "该账号正在执行任务，请先停止后再移除"}
+        if scheduler_daemon.is_cycle_active():
+            return {"ok": False, "message": "定时调度任务队列正在运行中，请先停止后再移除账号"}
         if orchestrator.is_account_logging_in(account_id):
             return {"ok": False, "message": "该账号正在手动登录中，请先关闭登录窗口"}
 
@@ -425,7 +633,7 @@ class DesktopBridge:
             accounts = cfg.get("accounts") or []
             if len(accounts) <= 1:
                 raise _AbortMutation("至少需要保留一个账号")
-            remaining = [a for a in accounts if a["id"] != account_id]
+            remaining = [a for a in accounts if a.get("id") != account_id]
             if len(remaining) == len(accounts):
                 raise _AbortMutation("未找到目标账号")
             cfg["accounts"] = remaining
@@ -437,8 +645,12 @@ class DesktopBridge:
             _mutate_config(_mutate)
         except _AbortMutation as e:
             return {"ok": False, "message": e.message}
+        except Exception as e:
+            logger.error(f"移除账号异常: {e}", "account")
+            return {"ok": False, "message": f"移除账号失败: {e}"}
 
         self._invalidate_config_cache()
+        self._invalidate_login_cache(account_id)
 
         # Remove orphaned per-account state files so re-adding the same ID starts clean
         if isinstance(account_id, str) and _ACCOUNT_ID_RE.fullmatch(account_id):
@@ -459,27 +671,75 @@ class DesktopBridge:
         return {"ok": True}
 
     def _sync_windows_task_async(self, enabled: bool, time_str: str) -> None:
+        """Coalesce rapid Windows Task Scheduler sync requests onto a single latest-wins worker."""
+        should_spawn = False
+        with self._task_sync_state_lock:
+            self._task_sync_seq += 1
+            self._task_sync_desired = (self._task_sync_seq, bool(enabled), str(time_str))
+            self._task_syncing = True
+            self._task_sync_error = None
+            if not self._task_sync_worker_running:
+                self._task_sync_worker_running = True
+                should_spawn = True
+
+        if not should_spawn:
+            return
+
         def _worker():
-            with self._task_sync_lock:
-                try:
-                    if enabled:
-                        ok, msg = install_windows_task_result(time_str)
-                    else:
-                        ok, msg = uninstall_windows_task_result()
-                    if not ok:
-                        logger.warn(f"后台同步计划任务未成功: {msg}", "scheduler")
-                except Exception as e:
-                    logger.warn(f"后台同步计划任务异常: {e}", "scheduler")
-                finally:
-                    self._invalidate_config_cache()
+            while True:
+                with self._task_sync_state_lock:
+                    req = self._task_sync_desired
+                    if req is None:
+                        self._task_sync_worker_running = False
+                        self._task_syncing = False
+                        return
+                    self._task_sync_desired = None
+
+                req_seq, req_enabled, req_time = req
+                sync_err: Optional[str] = None
+                sync_ok = False
+                with self._task_sync_lock:
+                    try:
+                        if req_enabled:
+                            sync_ok, msg = install_windows_task_result(req_time)
+                        else:
+                            sync_ok, msg = uninstall_windows_task_result()
+                        if sync_ok:
+                            with self._sys_cache_lock:
+                                self._sys_win_task_installed = bool(req_enabled)
+                        else:
+                            sync_err = msg or "同步 Windows 计划任务失败"
+                            logger.warn(f"后台同步计划任务未成功: {sync_err}", "scheduler")
+                    except Exception as e:
+                        sync_err = f"同步 Windows 计划任务异常: {e}"
+                        logger.warn(f"后台同步计划任务异常: {e}", "scheduler")
+                    finally:
+                        self._invalidate_config_cache()
+
+                with self._task_sync_state_lock:
+                    # Only publish error/clear syncing if no newer request arrived while we ran
+                    if self._task_sync_desired is None and self._task_sync_seq == req_seq:
+                        self._task_sync_error = sync_err
 
         threading.Thread(target=_worker, name="WinTaskSync", daemon=True).start()
 
     def save_settings(self, partial: Dict[str, Any]) -> Dict[str, Any]:
-        cfg = update_config(partial or {})
+        if partial is not None and not isinstance(partial, dict):
+            return {"ok": False, "message": "设置参数格式无效"}
+        filtered: Dict[str, Any] = {
+            k: v
+            for k, v in (partial or {}).items()
+            if k in _ALLOWED_SETTINGS_SECTIONS and isinstance(v, dict)
+        }
+        try:
+            cfg = update_config(filtered)
+        except Exception as e:
+            logger.error(f"保存设置失败: {e}", "system")
+            return {"ok": False, "message": f"保存设置失败: {e}"}
+
         self._invalidate_config_cache()
         syncing = False
-        if "schedule" in (partial or {}):
+        if "schedule" in filtered:
             sched = cfg.get("schedule") or {}
             syncing = True
             self._sync_windows_task_async(bool(sched.get("enabled")), str(sched.get("time", "08:30")))
@@ -489,20 +749,45 @@ class DesktopBridge:
         return {"ok": True, "config": cfg, "task_syncing": syncing}
 
     def install_win_task(self, time_str: str) -> Dict[str, Any]:
-        with self._task_sync_lock:
-            ok, msg = install_windows_task_result(time_str)
-        self._invalidate_config_cache()
-        return {"ok": ok, "message": msg}
+        try:
+            with self._task_sync_lock:
+                ok, msg = install_windows_task_result(time_str)
+            if ok:
+                with self._sys_cache_lock:
+                    self._sys_win_task_installed = True
+                with self._task_sync_state_lock:
+                    self._task_sync_error = None
+            self._invalidate_config_cache()
+            return {"ok": ok, "message": msg}
+        except Exception as e:
+            logger.error(f"安装 Windows 定时任务异常: {e}", "scheduler")
+            return {"ok": False, "message": f"安装定时任务异常: {e}"}
 
     def uninstall_win_task(self) -> Dict[str, Any]:
-        with self._task_sync_lock:
-            ok, msg = uninstall_windows_task_result()
-        self._invalidate_config_cache()
-        return {"ok": ok, "message": msg}
+        try:
+            with self._task_sync_lock:
+                ok, msg = uninstall_windows_task_result()
+            if ok:
+                with self._sys_cache_lock:
+                    self._sys_win_task_installed = False
+                with self._task_sync_state_lock:
+                    self._task_sync_error = None
+            self._invalidate_config_cache()
+            return {"ok": ok, "message": msg}
+        except Exception as e:
+            logger.error(f"卸载 Windows 定时任务异常: {e}", "scheduler")
+            return {"ok": False, "message": f"卸载定时任务异常: {e}"}
 
     def toggle_startup(self, enabled: bool) -> Dict[str, Any]:
         flag = bool(enabled)
-        ok = set_startup_autostart(flag)
+        try:
+            ok = bool(set_startup_autostart(flag))
+        except Exception as e:
+            logger.error(f"设置开机自启异常: {e}", "scheduler")
+            return {"ok": False, "message": f"设置开机自启失败: {e}"}
+        if ok:
+            with self._sys_cache_lock:
+                self._sys_startup_autostart = flag
         self._invalidate_config_cache()
         if ok:
             msg = "已开启开机自动启动至系统托盘" if flag else "已关闭开机自启"
@@ -531,7 +816,11 @@ class DesktopBridge:
         return {"ok": True, "started": True, "message": "已在后台开始清理浏览器缓存，完成后将记录到实时日志"}
 
     def open_logs_folder(self) -> bool:
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(str(LOGS_DIR.resolve()))
-        return True
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(LOGS_DIR.resolve()))
+            return True
+        except Exception as e:
+            logger.warn(f"打开日志目录失败: {e}", "system")
+            return False

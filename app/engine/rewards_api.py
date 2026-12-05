@@ -66,8 +66,8 @@ def _init_win32_dpapi():
                 ("pbData", ctypes.POINTER(ctypes.c_char)),
             ]
 
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
         crypt32.CryptProtectData.argtypes = [
             ctypes.POINTER(DATA_BLOB),
@@ -125,7 +125,7 @@ def dpapi_protect(data: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise RuntimeError(f"CryptProtectData failed (error={ctypes.GetLastError()})")
+        raise RuntimeError(f"CryptProtectData failed (error={ctypes.get_last_error()})")
 
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
@@ -161,7 +161,7 @@ def dpapi_unprotect(data: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise RuntimeError(f"CryptUnprotectData failed (error={ctypes.GetLastError()})")
+        raise RuntimeError(f"CryptUnprotectData failed (error={ctypes.get_last_error()})")
 
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
@@ -871,10 +871,13 @@ def parse_getuserinfo_to_snapshot(
     else:
         mob_status = MobileCheckInStatus(available=False, oauth_ready=oauth_ready)
 
-    # 9. Claimable points (preserve same-day web value if unavailable in getuserinfo)
-    claimable_points = _safe_int(dash.get("claimablePoints"), 0)
-    if claimable_points <= 0 and prev_today:
+    # 9. Claimable points (trust explicit dash value including 0; preserve same-day web value only if omitted)
+    if "claimablePoints" in dash and dash.get("claimablePoints") is not None:
+        claimable_points = _safe_int(dash.get("claimablePoints"), 0)
+    elif prev_today:
         claimable_points = _safe_int(prev_today.get("claimable_points"), 0)
+    else:
+        claimable_points = 0
 
     notes: List[str] = ["source:api_getuserinfo"]
     if isinstance(dapi_summary, dict):

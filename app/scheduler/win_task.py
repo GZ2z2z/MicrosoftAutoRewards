@@ -84,7 +84,7 @@ def _get_retry_interval_min(sched_cfg: Optional[Dict[str, Any]] = None) -> int:
         raw = (sched_cfg or {}).get("retry_interval_min", 60)
         if raw is None or isinstance(raw, bool):
             return 60
-        return max(15, min(1440, int(raw)))
+        return max(10, min(1440, int(raw)))
     except Exception:
         return 60
 
@@ -238,7 +238,7 @@ def install_windows_task_result(
         f"-RepetitionDuration (New-TimeSpan -Hours 23 -Minutes 55)).Repetition\n"
         f"{logon_lines}\n"
         "$settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable "
-        "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)\n"
+        "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 4)\n"
         f"Register-ScheduledTask -TaskName {_ps_single_quote(WIN_TASK_NAME)} "
         "-Action $action -Trigger $triggers -Settings $settings -Force | Out-Null\n"
     )
@@ -368,6 +368,13 @@ def set_startup_autostart(enabled: bool) -> bool:
                     pass
                 logger.info("已关闭开机自启。", "scheduler")
         update_config({"schedule": {"run_on_startup": enabled}})
+        # Keep Windows Task Scheduler's -AtLogOn trigger synchronized with tray autostart
+        try:
+            if is_windows_task_installed(force_refresh=True):
+                sched = (load_config().get("schedule") or {})
+                install_windows_task_result(time_str=str(sched.get("time", "08:30")))
+        except Exception as sync_err:
+            logger.warn(f"同步 Windows 计划任务登录触发器失败: {sync_err}", "scheduler")
         return True
     except Exception as e:
         logger.error(f"设置开机自启失败: {e}", "scheduler")

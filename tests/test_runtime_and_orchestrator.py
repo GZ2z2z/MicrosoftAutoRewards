@@ -216,7 +216,7 @@ class TestBridgeCleanup(unittest.TestCase):
 
 
 class TestOrchestratorCoreInvariants(unittest.TestCase):
-    def test_api_first_inspect_zero_browser_launch(self):
+    def test_inspect_always_headless_and_releases_resources(self):
         from app.engine import orchestrator as orch_mod
 
         with isolated_config_env():
@@ -225,6 +225,8 @@ class TestOrchestratorCoreInvariants(unittest.TestCase):
                 {"id": "acc_api", "name": "API", "email": "a@e.com", "profile_dir": "profiles/acc_api", "enabled": True}
             ]
             cfg["active_account_id"] = "acc_api"
+            cfg["browser"]["edge_browse_mode"] = "background_window"
+            cfg["browser"]["headless_for_tasks"] = False
             cfg_mod.save_config(cfg)
 
             fake_snap = DailySnapshot(
@@ -233,16 +235,26 @@ class TestOrchestratorCoreInvariants(unittest.TestCase):
                 total_points=8888,
                 streak_days=10,
             )
+            fake_drv = mock.MagicMock()
+            fake_insp = mock.MagicMock()
+            fake_insp.is_logged_in.return_value = True
+            fake_insp.fetch_full_snapshot.return_value = fake_snap
 
             orch = orch_mod.RewardsOrchestrator()
             with (
-                mock.patch("app.engine.rewards_api.ApiRewardsInspector.fetch_full_snapshot", return_value=fake_snap),
-                mock.patch.object(orch_mod, "create_driver", side_effect=AssertionError("Must NOT launch browser when API-first succeeds!")),
+                mock.patch.object(orch_mod, "create_driver", return_value=fake_drv) as mock_create,
+                mock.patch.object(orch_mod, "RewardsInspector", return_value=fake_insp),
+                mock.patch.object(orch_mod, "save_web_cookies_from_driver"),
+                mock.patch.object(orch_mod, "cleanup_driver_process") as mock_clean,
+                mock.patch.object(orch_mod, "release_profile_locks") as mock_release,
             ):
                 snap = orch.inspect_account(account_id="acc_api")
 
             self.assertIsNotNone(snap)
             self.assertEqual(snap["total_points"], 8888)
+            self.assertEqual(mock_create.call_args.kwargs.get("mode"), "headless")
+            mock_clean.assert_called_once_with(fake_drv)
+            mock_release.assert_called_once()
 
     def test_browser_free_standalone_mobile_checkin_no_browser(self):
         from app.engine import orchestrator as orch_mod

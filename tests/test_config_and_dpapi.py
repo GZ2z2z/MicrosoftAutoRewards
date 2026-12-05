@@ -149,14 +149,11 @@ class TestConfigSafetyAndDefaults(unittest.TestCase):
         dc = cfg_mod.DEFAULT_CONFIG
         self.assertGreaterEqual(dc["browser"]["min_search_delay"], 20)
         self.assertGreaterEqual(dc["browser"]["max_search_delay"], 45)
-        self.assertEqual(dc["browser"].get("edge_browse_mode"), "background_window")
-        self.assertTrue(
-            dc.get("api_first_inspect")
-            or dc["browser"].get("api_first_inspect")
-            or dc["tasks"].get("api_first_inspect"),
-            "api_first_inspect default must be True",
-        )
+        self.assertEqual(dc["browser"].get("edge_browse_mode"), "headless")
+        self.assertIs(dc["browser"].get("headless_for_tasks"), True)
+        self.assertNotIn("api_first_inspect", dc["browser"])
         sched = dc["schedule"]
+        self.assertEqual(sched.get("max_daily_attempts"), 2)
         self.assertEqual(sched.get("random_jitter_min"), 30)
         self.assertEqual(sched.get("account_gap_min"), 8)
         self.assertEqual(sched.get("account_gap_max"), 20)

@@ -683,6 +683,11 @@ body[data-theme="dark"] .btn-primary {
   color: var(--warn);
 }
 
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .badge-off {
   background: var(--bg-subtle);
   color: var(--text-secondary);
@@ -1009,6 +1014,21 @@ body[data-theme="dark"] .btn-primary {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
+  flex-wrap: wrap;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.settings-save-bar.dirty {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.settings-save-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
   flex-wrap: wrap;
 }
 

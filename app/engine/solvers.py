@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import random
 import time
+from typing import Optional
 
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
@@ -24,21 +25,9 @@ from app.engine.browser import (
 from app.logger import logger
 
 
-def _trigger_bing_search_offer_engagement(driver, stop_event=None):
-    """
-    For Bing SERP URL-offer tasks (e.g. REWARDSQUIZ_DailySet_UrlOffer / BTDSUOID),
-    wake the Bing Rewards corner flyout via native click and perform an organic SERP click-through.
-    """
-    cur_url = (driver.current_url or "").lower()
-    if "bing.com/search" not in cur_url:
-        return
-
-    simulate_scroll(driver, steps=2, stop_event=stop_event)
-    if stop_event and stop_event.is_set():
-        return
-
+def _wake_bing_rewards_badge(driver, stop_event=None) -> None:
+    """Lightly wake the Bing header Rewards corner flyout (#id_rh_w / #id_rc / a#id_rh) to flush beacons."""
     try:
-        # Wake Bing header Rewards widget (#id_rh_w / #id_rc / a#id_rh) natively
         badge_el = None
         for sel in ("#id_rh_w", "#id_rc", "a#id_rh"):
             els = driver.find_elements(By.CSS_SELECTOR, sel)
@@ -61,10 +50,38 @@ def _trigger_bing_search_offer_engagement(driver, stop_event=None):
     except Exception:
         pass
 
+
+def _trigger_bing_search_offer_engagement(driver, stop_event=None):
+    """
+    For Bing SERP URL-offer tasks (e.g. REWARDSQUIZ_DailySet_UrlOffer / BTDSUOID / RewardsDO / ML2G76),
+    wake the Bing Rewards corner flyout via native click and perform an organic SERP click-through.
+    """
+    cur_url = (driver.current_url or "").lower()
+    if "bing.com/search" not in cur_url:
+        return
+
+    simulate_scroll(driver, steps=2, stop_event=stop_event)
     if stop_event and stop_event.is_set():
         return
 
-    if any(k in cur_url for k in ("urloffer", "btdsuoid", "rewardsquiz", "filters=")):
+    _wake_bing_rewards_badge(driver, stop_event=stop_event)
+
+    if stop_event and stop_event.is_set():
+        return
+
+    offer_tokens = (
+        "urloffer",
+        "btdsuoid",
+        "rewardsquiz",
+        "filters=",
+        "rewardsdo",
+        "ocid=",
+        "rnoreward=",
+        "form=ml",
+        "form=tg",
+        "form=dset",
+    )
+    if any(k in cur_url for k in offer_tokens):
         search_tab = driver.current_window_handle
         try:
             links = driver.find_elements(By.CSS_SELECTOR, "#b_results li.b_algo h2 a[href^='http']")
@@ -249,13 +266,51 @@ def solve_puzzle(driver, stop_event=None) -> bool:
     return False
 
 
+def _is_multi_question_quiz_page(driver) -> bool:
+    """Return True if the page displays a multi-question Quiz or This-or-That rather than a 1-click Daily Poll."""
+    try:
+        return bool(
+            driver.execute_script(
+                r"""
+                const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                if (vis(document.querySelector('#rqStartQuiz, #rqHeaderCredits, .btq_main, .btq_quesP'))) {
+                    return true;
+                }
+                if (document.querySelectorAll('div[data-serpquery]').length >= 2) {
+                    return true;
+                }
+                const hdrs = Array.from(document.querySelectorAll('#rqHeader, .rqHeader, .bt_qHeader, .wk_Header, .bt_queText, .rqQuestion'));
+                for (const h of hdrs) {
+                    if (!vis(h)) continue;
+                    const t = (h.innerText || '').trim();
+                    if (/\b\d+\s*(?:\/|of)\s*(?:[3-9]|10|30|40|50)\b/i.test(t) || /this\s+or\s+that|二选一/i.test(t)) {
+                        return true;
+                    }
+                }
+                return false;
+                """
+            )
+        )
+    except Exception:
+        return False
+
+
 def solve_poll(driver, stop_event=None) -> bool:
     try:
+        if _is_multi_question_quiz_page(driver):
+            return False
+
         poll_cards = driver.find_elements(
             By.CSS_SELECTOR,
             "div[id^='btoption'], #btoption0, #btoption1, .btOptionCard, .bt_Option",
         )
-        visible = [c for c in poll_cards if c.is_displayed()]
+        visible = []
+        for c in poll_cards:
+            try:
+                if c.is_displayed():
+                    visible.append(c)
+            except Exception:
+                continue
         if visible:
             # Human reading/thinking pause before voting
             human_sleep(1.5, 3.2, stop_event)
@@ -263,7 +318,8 @@ def solve_poll(driver, stop_event=None) -> bool:
                 return False
             choice = random.choice(visible[:2])
             if native_click(driver, choice, pause_range=(0.25, 0.6), js_fallback=True, stop_event=stop_event):
-                human_sleep(2.5, 4.2, stop_event)
+                if human_sleep(2.5, 4.2, stop_event):
+                    return True
                 logger.success("已完成每日投票。", "solver")
                 return True
     except Exception:
@@ -274,12 +330,142 @@ def solve_poll(driver, stop_event=None) -> bool:
 def _click_first_visible(driver, css_selector: str, stop_event=None) -> bool:
     for el in driver.find_elements(By.CSS_SELECTOR, css_selector):
         try:
-            if el.is_displayed():
-                if native_click(driver, el, pause_range=(0.2, 0.5), js_fallback=True, stop_event=stop_event):
-                    return True
+            if not el.is_displayed():
+                continue
+            if el.get_attribute("disabled") or el.get_attribute("aria-disabled") == "true":
+                continue
+            if native_click(driver, el, pause_range=(0.2, 0.5), js_fallback=True, stop_event=stop_event):
+                return True
         except Exception:
             continue
     return False
+
+
+def _click_btq_next_or_results_by_text(driver, stop_event=None) -> bool:
+    """Fallback inside .btq_main to locate visible '下一题' / '查看结果' / 'Next' buttons by text."""
+    try:
+        btn = driver.execute_script(
+            r"""
+            const root = document.querySelector('.btq_main');
+            if (!root) return null;
+            const els = Array.from(root.querySelectorAll('a, button, [role="button"]'));
+            for (const el of els) {
+                const vis = !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+                if (!vis) continue;
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (/^(下一题|查看结果|查看分数|结果|next\s*question|view\s*results?|see\s*results?|finish)$/i.test(t)) {
+                    return el;
+                }
+            }
+            return null;
+            """
+        )
+        if btn is not None:
+            return native_click(driver, btn, pause_range=(0.2, 0.5), js_fallback=True, stop_event=stop_event)
+    except Exception:
+        pass
+    return False
+
+
+def _find_visible_quiz_options(driver) -> list:
+    """
+    Collect visible, enabled quiz answer options.
+    Scopes BingQA (.btq_main) options strictly to the active .btq_quesP container
+    when present so answered/hidden questions are never re-clicked.
+    """
+    classic_selector = (
+        "input[name='rqAnswerOption'], .rqOption:not(.wrongOption):not(.rqDisabled), "
+        ".rq_button, .btOptionCard, div.wk_Circle, .wk_Option, div[id^='Option'], [data-option]"
+    )
+    active_btq_selector = (
+        ".btq_quesP:not(.btq_hideCompulsary) .btq_opts a.acf-button-standard__link, "
+        ".btq_quesP:not(.btq_hideCompulsary) .btq_opts button"
+    )
+    generic_btq_selector = ".btq_opts a.acf-button-standard__link, .btq_opts button"
+
+    candidates = []
+    try:
+        has_btq_ques = bool(driver.find_elements(By.CSS_SELECTOR, ".btq_quesP"))
+    except Exception:
+        has_btq_ques = False
+
+    if has_btq_ques:
+        candidates.extend(driver.find_elements(By.CSS_SELECTOR, active_btq_selector))
+    else:
+        candidates.extend(driver.find_elements(By.CSS_SELECTOR, classic_selector))
+        candidates.extend(driver.find_elements(By.CSS_SELECTOR, generic_btq_selector))
+
+    if has_btq_ques and not candidates:
+        candidates.extend(driver.find_elements(By.CSS_SELECTOR, classic_selector))
+
+    visible = []
+    seen = set()
+    for o in candidates:
+        try:
+            if not o.is_displayed():
+                continue
+            if o.get_attribute("disabled") or o.get_attribute("aria-disabled") == "true":
+                continue
+            cls = (o.get_attribute("class") or "").lower()
+            if any(bad in cls for bad in ("wrongoption", "rqdisabled", "btq_optsel", "btq_correct", "btq_wrong")):
+                continue
+            oid = getattr(o, "id", None) or id(o)
+            if oid not in seen:
+                seen.add(oid)
+                visible.append(o)
+        except Exception:
+            continue
+    return visible
+
+
+def _get_quiz_question_fingerprint(driver) -> str:
+    """Read visible question text / progress counter to detect auto-advancing classic quiz transitions."""
+    try:
+        res = driver.execute_script(
+            r"""
+            const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+            const parts = [];
+            for (const sel of [
+                '#rqHeaderCredits',
+                '.rqQuestion',
+                '.rq_question',
+                '.bt_queText',
+                '.btq_quesP:not(.btq_hideCompulsary) .btq_ques',
+                '.btq_quesP:not(.btq_hideCompulsary) h2',
+                '.btq_quesP:not(.btq_hideCompulsary) h3'
+            ]) {
+                const el = document.querySelector(sel);
+                if (vis(el)) {
+                    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (txt) parts.push(txt);
+                }
+            }
+            return parts.join(' | ');
+            """
+        )
+        return str(res or "").strip()
+    except Exception:
+        return ""
+
+
+def _option_signature(opt) -> tuple:
+    """
+    Build a rich per-option signature that distinguishes classic Bing <input name='rqAnswerOption'>
+    elements across auto-advancing questions (where tag_name='input', .text='', and id='rqAnswerOption0..3'
+    stay identical while value / data-option / aria-label change!).
+    """
+    try:
+        return (
+            (opt.tag_name or "").lower(),
+            (opt.text or "").strip(),
+            (opt.get_attribute("id") or "").strip(),
+            (opt.get_attribute("value") or "").strip(),
+            (opt.get_attribute("data-option") or "").strip(),
+            (opt.get_attribute("aria-label") or "").strip(),
+        )
+    except Exception:
+        return (id(opt),)
 
 
 def solve_quiz(driver, stop_event=None) -> bool:
@@ -288,51 +474,74 @@ def solve_quiz(driver, stop_event=None) -> bool:
     try:
         if _click_first_visible(
             driver,
-            "#rqStartQuiz, input[id*='StartQuiz'], input[value*='quiz'], input[value*='开始'], button[id*='StartQuiz']",
+            "#rqStartQuiz, input[id*='StartQuiz'], input[value*='quiz'], input[value*='开始'], "
+            "button[id*='StartQuiz'], .btq_startBtn a, .btq_startBtn button",
             stop_event=stop_event,
         ):
             human_sleep(1.6, 2.8, stop_event)
 
-        option_selector = (
-            "input[name='rqAnswerOption'], .rqOption:not(.wrongOption):not(.rqDisabled), "
-            ".rq_button, .btOptionCard, div.wk_Circle, .wk_Option, div[id^='Option'], [data-option], "
-            ".btq_quesP:not(.btq_hideCompulsary) .btq_opts a.acf-button-standard__link, "
-            ".btq_opts a.acf-button-standard__link"
-        )
         next_selector = (
             ".btq_viewRes a, .btq_viewRes button, "
             ".btq_nxtQues button, .btq_nxtQues a, "
             "#rqAnswerOptionNext, input[value*='Next'], input[value*='下一题'], button[id*='Next']"
         )
 
-        for _ in range(24):
+        tried_sigs = set()
+        last_q_fp = ""
+        last_opt_sigs: Optional[frozenset] = None
+
+        for _ in range(28):
             if stop_event and stop_event.is_set():
                 return answered
 
-            options = driver.find_elements(By.CSS_SELECTOR, option_selector)
-            visible = []
-            for o in options:
-                try:
-                    if o.is_displayed():
-                        visible.append(o)
-                except Exception:
-                    continue
+            # 1. Always check "Next question / View results" FIRST: on BingQA (.btq_main),
+            # answer options remain visible after answering while .btq_nxtQues / .btq_viewRes appears!
+            if _click_first_visible(driver, next_selector, stop_event=stop_event) or _click_btq_next_or_results_by_text(
+                driver, stop_event=stop_event
+            ):
+                answered = True
+                tried_sigs.clear()
+                last_q_fp = ""
+                last_opt_sigs = None
+                human_sleep(2.4, 3.8, stop_event)
+                continue
 
-            if not visible:
-                if _click_first_visible(driver, next_selector, stop_event=stop_event):
-                    answered = True
-                    human_sleep(2.4, 3.8, stop_event)
-                    continue
-                summary_text = driver.execute_script(
-                    "return ((document.querySelector('.rqHeader, #rqHeader, .c-heading, #quizCompleteContainer, .btq_main') || {}).innerText || '') "
-                    "+ (document.querySelector('.btq_sumPromoLink') ? ' __btq_done__' : '');"
-                )
+            # 2. Check if quiz completion summary is already displayed
+            summary_text = driver.execute_script(
+                "const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));"
+                "const doneEl = document.querySelector('#quizCompleteContainer, .btq_sumPromoLink');"
+                "if (vis(doneEl)) return '__quiz_done__';"
+                "const hdr = document.querySelector('.rqHeader, #rqHeader, .c-heading, .btq_sumHdr, .btq_main');"
+                "return (hdr && vis(hdr)) ? (hdr.innerText || '') : '';"
+            )
+            if "__quiz_done__" in (summary_text or ""):
+                answered = True
+                break
+
+            # 3. Detect in-place auto-advancing question transitions (classic Bing quizzes reuse
+            # rqAnswerOption0..3 without any Next button) and clear tried_sigs accordingly.
+            cur_q_fp = _get_quiz_question_fingerprint(driver)
+            if cur_q_fp and last_q_fp and cur_q_fp != last_q_fp:
+                tried_sigs.clear()
+            if cur_q_fp:
+                last_q_fp = cur_q_fp
+
+            visible = _find_visible_quiz_options(driver)
+            sig_pairs = [(o, _option_signature(o)) for o in visible]
+            cur_opt_sigs = frozenset(sig for _, sig in sig_pairs)
+            if last_opt_sigs is not None and cur_opt_sigs and cur_opt_sigs.isdisjoint(last_opt_sigs):
+                tried_sigs.clear()
+            if cur_opt_sigs:
+                last_opt_sigs = cur_opt_sigs
+
+            fresh_visible = [(o, sig) for o, sig in sig_pairs if sig not in tried_sigs]
+
+            if not fresh_visible:
                 if any(
                     kw in (summary_text or "").lower()
-                    for kw in ["完成", "恭喜", "congratulations", "earned", "你答对了", "__btq_done__"]
+                    for kw in ["完成", "恭喜", "congratulations", "earned", "你答对了", "__quiz_done__"]
                 ):
                     answered = True
-                    break
                 break
 
             # Human thinking pause before picking an answer
@@ -340,14 +549,17 @@ def solve_quiz(driver, stop_event=None) -> bool:
             if stop_event and stop_event.is_set():
                 return answered
 
-            choice = random.choice(visible)
+            choice, sig = random.choice(fresh_visible)
             is_link = (choice.tag_name or "").lower() == "a"
             if native_click(driver, choice, pause_range=(0.2, 0.5), js_fallback=True, stop_event=stop_event):
                 answered = True
-            wait_range = (2.6, 4.2) if is_link else (1.5, 2.8)
+                tried_sigs.add(sig)
+            wait_range = (2.4, 3.8) if is_link else (1.5, 2.8)
             human_sleep(wait_range[0], wait_range[1], stop_event)
 
         if answered and not (stop_event and stop_event.is_set()):
+            if "bing.com/search" in (driver.current_url or "").lower():
+                _wake_bing_rewards_badge(driver, stop_event=stop_event)
             logger.success("已完成问答测验。", "solver")
         return answered
     except Exception as exc:
@@ -358,19 +570,68 @@ def solve_quiz(driver, stop_event=None) -> bool:
 
 
 def solve_this_or_that(driver, stop_event=None) -> bool:
+    """Solve multi-question This-or-That (二选一) quizzes across all questions (typically 10)."""
+    answered = False
     try:
-        cards = driver.find_elements(By.CSS_SELECTOR, ".btOptionCard, div[id^='btoption'], div[data-serpquery]")
-        visible = [c for c in cards if c.is_displayed()]
-        if len(visible) >= 2:
+        if _click_first_visible(
+            driver,
+            "#rqStartQuiz, input[id*='StartQuiz'], button[id*='StartQuiz']",
+            stop_event=stop_event,
+        ):
+            human_sleep(1.6, 2.8, stop_event)
+
+        prev_round_sigs: Optional[frozenset] = None
+        stalled_rounds = 0
+
+        for _ in range(12):
+            if stop_event and stop_event.is_set():
+                return answered
+
+            done_flag = driver.execute_script(
+                "const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));"
+                "return vis(document.querySelector('#quizCompleteContainer'));"
+            )
+            if done_flag:
+                answered = True
+                break
+
+            cards = driver.find_elements(By.CSS_SELECTOR, ".btOptionCard, div[id^='btoption'], div[data-serpquery]")
+            visible = []
+            for c in cards:
+                try:
+                    if c.is_displayed():
+                        visible.append(c)
+                except Exception:
+                    continue
+
+            if len(visible) < 2:
+                break
+
+            cur_sigs = frozenset(_option_signature(c) for c in visible[:2])
+            if prev_round_sigs is not None and cur_sigs == prev_round_sigs:
+                stalled_rounds += 1
+                if stalled_rounds >= 2:
+                    break
+            else:
+                stalled_rounds = 0
+            prev_round_sigs = cur_sigs
+
             # Human thinking pause before picking an option
             human_sleep(1.8, 3.5, stop_event)
             if stop_event and stop_event.is_set():
-                return False
+                return answered
             choice = random.choice(visible[:2])
             if native_click(driver, choice, pause_range=(0.25, 0.55), js_fallback=True, stop_event=stop_event):
-                human_sleep(2.5, 4.0, stop_event)
-                logger.success("已完成二选一互动。", "solver")
-                return True
+                answered = True
+                if human_sleep(2.5, 4.0, stop_event):
+                    return answered
+            else:
+                break
+
+        if answered and not (stop_event and stop_event.is_set()):
+            if "bing.com/search" in (driver.current_url or "").lower():
+                _wake_bing_rewards_badge(driver, stop_event=stop_event)
+            logger.success("已完成二选一互动。", "solver")
+        return answered
     except Exception:
-        pass
-    return False
+        return answered

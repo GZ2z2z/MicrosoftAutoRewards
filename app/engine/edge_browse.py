@@ -94,12 +94,36 @@ def _extract_edge_tile_from_getuserinfo(data: Optional[Dict[str, Any]]) -> Optio
 
 
 def _is_driver_headless(driver) -> bool:
+    mar_mode = str(getattr(driver, "_mar_mode", "") or "").strip().lower()
+    if mar_mode == "headless":
+        return True
+    if mar_mode in ("visible", "background_window"):
+        return False
+
     caps = getattr(driver, "capabilities", None) or {}
-    for opt_key in ("ms:edgeOptions", "goog:chromeOptions"):
-        args = (caps.get(opt_key) or {}).get("args") or []
-        if any("--headless" in str(a).lower() for a in args):
+    if isinstance(caps, dict):
+        for opt_key in ("ms:edgeOptions", "goog:chromeOptions"):
+            args = (caps.get(opt_key) or {}).get("args") or []
+            if any("--headless" in str(a).lower() for a in args):
+                return True
+
+    try:
+        ua = str(driver.execute_script("return navigator.userAgent || '';") or "").lower()
+        if "headless" in ua:
             return True
+    except Exception:
+        pass
     return False
+
+
+def _call_get_edge_tile(inspector: RewardsInspector, stop_event=None, force_reload: bool = False):
+    try:
+        return inspector.get_edge_browse_tile(stop_event=stop_event, force_reload=force_reload)
+    except TypeError:
+        try:
+            return inspector.get_edge_browse_tile(stop_event=stop_event)
+        except TypeError:
+            return inspector.get_edge_browse_tile()
 
 
 def _check_edge_progress(
@@ -127,7 +151,7 @@ def _check_edge_progress(
         try:
             from app.engine.rewards_api import fetch_getuserinfo_in_browser  # type: ignore
 
-            raw = fetch_getuserinfo_in_browser(driver)
+            raw = fetch_getuserinfo_in_browser(driver, stop_event=stop_event)
             api_tile = _extract_edge_tile_from_getuserinfo(raw)
             if api_tile and api_tile.get("target"):
                 return api_tile
@@ -138,8 +162,9 @@ def _check_edge_progress(
         if stop_event and stop_event.is_set():
             return {"current": 0, "target": 30}
 
-        # 2. Fallback to DOM dashboard/earn tile inspection
-        tile = inspector.get_edge_browse_tile()
+        # 2. Fallback to DOM dashboard/earn tile inspection WITH forced reload so check_tab
+        # never reads a frozen/stale /dashboard DOM from earlier in the session!
+        tile = _call_get_edge_tile(inspector, stop_event=stop_event, force_reload=True)
         return tile or {"current": 0, "target": 30}
     except Exception:
         if stop_event and stop_event.is_set():
@@ -160,9 +185,10 @@ def run_edge_30min_browsing(
     stop_event=None,
     progress_cb=None,
     initial_tile: Optional[Dict[str, Any]] = None,
+    max_stalls: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Execute Edge 30-minute browsing streak until verified 30/30 or dynamic timeout.
+    Execute Edge 30-minute browsing streak until verified 30/30, stall cutoff, or dynamic timeout.
     """
     if stop_event and stop_event.is_set():
         logger.info("Edge 浏览打卡已响应停止信号，跳过执行。", "edge_browse")
@@ -170,7 +196,11 @@ def run_edge_30min_browsing(
 
     logger.info("正在检查【Edge 30 分钟浏览打卡】进度...", "edge_browse")
     try:
-        edge_tile = initial_tile if (initial_tile and initial_tile.get("target")) else inspector.get_edge_browse_tile()
+        edge_tile = (
+            initial_tile
+            if (initial_tile and initial_tile.get("target"))
+            else _call_get_edge_tile(inspector, stop_event=stop_event, force_reload=False)
+        )
     except Exception:
         if stop_event and stop_event.is_set():
             logger.info("Edge 浏览打卡已响应停止信号，安全退出。", "edge_browse")
@@ -192,8 +222,17 @@ def run_edge_30min_browsing(
         logger.success(f"Edge 浏览打卡已达标 ({cur_min}/{tgt_min} 分钟)，跳过。", "edge_browse")
         return {"available": True, "completed": True, "current_min": cur_min, "target_min": tgt_min}
 
+    is_headless = _is_driver_headless(driver)
+    stall_limit = max(1, int(max_stalls)) if max_stalls is not None else (2 if is_headless else 4)
+
     needed = max(1, tgt_min - cur_min)
     max_wait_min = min(50, max(20, needed + max_extra_minutes))
+    if is_headless:
+        logger.warn(
+            "当前处于无头 (headless) 模式：Microsoft Edge 原生 30 分钟浏览计时通常依赖有界面窗口，"
+            f"若连续 {stall_limit} 次核验无增长将提前中止以避免白白空转。",
+            "edge_browse",
+        )
     logger.info(
         f"当前 Edge 浏览进度: {cur_min}/{tgt_min} 分钟，预计还需 {needed} 分钟 (最长等待 {max_wait_min} 分钟)。",
         "edge_browse",
@@ -203,7 +242,7 @@ def run_edge_30min_browsing(
     check_tab = None
     try:
         # Keep Edge behind Z-order (normal on-screen coords) when running non-headless
-        if not _is_driver_headless(driver):
+        if not is_headless:
             send_browser_to_background(driver)
 
         # Trigger official streak activation beacons
@@ -309,6 +348,23 @@ def run_edge_30min_browsing(
 
                 if cur_min <= last_progress_min:
                     stall_count += 1
+                    if stall_count >= stall_limit:
+                        mode_tip = (
+                            "（无头模式通常无法触发 Edge 原生浏览计时，建议在设置中切换为 background_window 或 visible）"
+                            if is_headless
+                            else "（请确认 Edge 浏览器配置已正常同步登录态）"
+                        )
+                        logger.warn(
+                            f"Edge 浏览分钟数连续 {stall_count} 次核验无增长 (停滞在 {cur_min}/{tgt_min} 分钟)，提前终止以避免空转{mode_tip}。",
+                            "edge_browse",
+                        )
+                        return {
+                            "available": True,
+                            "completed": False,
+                            "current_min": cur_min,
+                            "target_min": tgt_min,
+                            "stalled": True,
+                        }
                     logger.warn(f"Edge 浏览分钟数连续 {stall_count} 次未增长，正在重新激活遥测信标...", "edge_browse")
                     if stall_count >= 2:
                         for act_url in (EDGE_STREAK_LAUNCH_URL, BING_STREAK_ACTIVATE_URL):
