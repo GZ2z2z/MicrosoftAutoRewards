@@ -161,6 +161,29 @@ function renderDashboard(state) {
   const lastErrorToday = isStatusToday && st.last_error ? String(st.last_error) : "";
   const missingTasks = todaySnap && Array.isArray(todaySnap.missing_tasks) ? todaySnap.missing_tasks : [];
 
+  const mob = (todaySnap && todaySnap.mobile_checkin && typeof todaySnap.mobile_checkin === "object") ? todaySnap.mobile_checkin : {};
+  const mobCur = Number(mob.current) || 0;
+  const mobTgt = Number(mob.target) || 1;
+  const mobRegionMismatch = Boolean(mob.region_mismatch);
+  const mobDapiDone = Boolean(mob.dapi_completed);
+  const mobDapiCountry = String(mob.dapi_country || "").trim().toLowerCase();
+  const mobWebCountry = String(mob.web_country || "").trim().toLowerCase();
+  const mobUnsynced = Boolean(todaySnap && mob.available && !mob.completed && (mobRegionMismatch || mobDapiDone));
+
+  const displayMissingTasks = missingTasks.map((t) => {
+    const txt = String(t || "");
+    if (mobUnsynced && txt.startsWith("移动应用签到") && !txt.includes("跨区未同步") && !txt.includes("未同步")) {
+      if (mobRegionMismatch && mobDapiDone) {
+        return `${txt} (DAPI ${mobDapiCountry || "?"} 已签，跨区未同步)`;
+      }
+      if (mobRegionMismatch) {
+        return `${txt} (跨区未同步)`;
+      }
+      return `${txt} (DAPI ${mobDapiCountry ? `${mobDapiCountry} ` : ""}已签，官网待同步)`;
+    }
+    return txt;
+  });
+
   const overallEl = document.getElementById("heroOverall");
   const missingEl = document.getElementById("heroMissingSummary");
   if (limitReachedToday) {
@@ -168,8 +191,8 @@ function renderDashboard(state) {
     overallEl.style.color = "var(--danger)";
     if (lastErrorToday) {
       missingEl.textContent = `今日已执行 ${attemptsToday}/${maxAttempts} 次，自动重试已停：${lastErrorToday}`;
-    } else if (missingTasks.length > 0) {
-      missingEl.textContent = `今日已执行 ${attemptsToday}/${maxAttempts} 次，自动重试已停 · 未达标: ${missingTasks.join(" · ")}`;
+    } else if (displayMissingTasks.length > 0) {
+      missingEl.textContent = `今日已执行 ${attemptsToday}/${maxAttempts} 次，自动重试已停 · 未达标: ${displayMissingTasks.join(" · ")}`;
     } else {
       missingEl.textContent = `今日已执行 ${attemptsToday}/${maxAttempts} 次仍未全部完成，当天不再自动补跑`;
     }
@@ -190,10 +213,10 @@ function renderDashboard(state) {
     overallEl.style.color = "var(--success)";
     missingEl.textContent = "今日所有可用任务已核验达标";
   } else {
-    overallEl.textContent = `待完成 ${missingTasks.length} 项`;
+    overallEl.textContent = `待完成 ${displayMissingTasks.length} 项`;
     overallEl.style.color = "var(--warn)";
     const retryNote = attemptsToday > 0 ? `（已执行 ${attemptsToday}/${maxAttempts} 次）` : "";
-    const detail = missingTasks.length > 0 ? missingTasks.join(" · ") : (lastErrorToday || "点击开始全套任务补全");
+    const detail = displayMissingTasks.length > 0 ? displayMissingTasks.join(" · ") : (lastErrorToday || "点击开始全套任务补全");
     missingEl.textContent = `${detail}${retryNote}`;
   }
 
@@ -204,18 +227,38 @@ function renderDashboard(state) {
   const edCur = todaySnap ? (Number(todaySnap.earn_daily_points_current) || 0) : 0;
   const edMax = todaySnap ? (Number(todaySnap.earn_daily_points_max) || 0) : 0;
   const sr = (todaySnap && todaySnap.search && typeof todaySnap.search === "object") ? todaySnap.search : {};
-  const mob = (todaySnap && todaySnap.mobile_checkin && typeof todaySnap.mobile_checkin === "object") ? todaySnap.mobile_checkin : {};
   const edge = (todaySnap && todaySnap.edge_browse && typeof todaySnap.edge_browse === "object") ? todaySnap.edge_browse : {};
 
   const srMax = Number(sr.max_points) || 0;
   const srCur = Number(sr.current) || 0;
   const srPct = srMax > 0 ? (srCur / srMax) * 100 : 0;
   const srDone = srMax > 0 && srCur >= srMax;
-  const mobCur = Number(mob.current) || 0;
-  const mobTgt = Number(mob.target) || 1;
   const edgeCur = Number(edge.current_min) || 0;
   const edgeTgt = Number(edge.target_min) || 30;
   const staleHint = "昨日快照 · 待今日实时检测";
+
+  let mobSub = isStaleYesterday ? staleHint : "DAPI 免手机自动签到";
+  let mobBadgeText = null;
+  let mobRingColor = null;
+  if (todaySnap) {
+    if (!mob.available) {
+      mobSub = "当前账号无移动签到卡";
+    } else if (mobUnsynced) {
+      if (mobRegionMismatch && mobDapiDone) {
+        mobSub = `官网: ${mobCur}/${mobTgt} (DAPI ${mobDapiCountry || "?"} 已签，跨区未同步)`;
+        mobBadgeText = "待完成 · 跨区未同步";
+      } else if (mobRegionMismatch) {
+        mobSub = `官网: ${mobCur}/${mobTgt} (官网 ${mobWebCountry || "?"} / DAPI ${mobDapiCountry || "?"} 跨区)`;
+        mobBadgeText = "待完成 · 跨区未同步";
+      } else {
+        mobSub = `官网: ${mobCur}/${mobTgt} (DAPI ${mobDapiCountry ? `${mobDapiCountry} ` : ""}已签，官网待同步)`;
+        mobBadgeText = "待完成 · 官网未同步";
+      }
+      mobRingColor = "var(--warn)";
+    } else {
+      mobSub = `签到: ${mobCur}/${mobTgt} (${mob.oauth_ready ? "OAuth就绪" : "首次自动授权"})`;
+    }
+  }
 
   const cards = [
     {
@@ -249,12 +292,12 @@ function renderDashboard(state) {
     {
       key: "mobile_checkin",
       title: "移动应用每日签到",
-      sub: todaySnap
-        ? (mob.available ? `签到: ${mobCur}/${mobTgt} (${mob.oauth_ready ? "OAuth就绪" : "首次自动授权"})` : "当前账号无移动签到卡")
-        : (isStaleYesterday ? staleHint : "DAPI 免手机自动签到"),
+      sub: mobSub,
       pct: todaySnap ? (mob.available ? (mobCur / Math.max(1, mobTgt)) * 100 : 100) : 0,
       done: Boolean(todaySnap && mob.completed),
       avail: !todaySnap || Boolean(mob.available),
+      badgeText: mobBadgeText,
+      ringColor: mobRingColor,
     },
     {
       key: "edge_browse",
@@ -276,12 +319,14 @@ function renderDashboard(state) {
         ? "账号无此项"
         : c.done
         ? "已完成"
+        : c.badgeText
+        ? c.badgeText
         : todaySnap
         ? "待完成"
         : isStaleYesterday
         ? "待今日检测"
         : "未检测";
-      const ringColor = !c.avail ? "var(--text-secondary)" : c.done ? "var(--success)" : "var(--accent)";
+      const ringColor = c.ringColor || (!c.avail ? "var(--text-secondary)" : c.done ? "var(--success)" : "var(--accent)");
       const disabledAttr = isRunning || isStartingAction ? "disabled" : "";
       return `
         <div class="module-card">

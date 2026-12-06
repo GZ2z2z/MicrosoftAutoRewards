@@ -29,7 +29,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-from app.config import BUNDLE_DIR, load_config
+from app.config import APP_VERSION, BUNDLE_DIR, load_config
 from app.engine.orchestrator import orchestrator
 from app.logger import logger
 from app.scheduler.daemon import run_scheduled_cycle, scheduler_daemon
@@ -267,6 +267,7 @@ def launch_desktop_app(start_minimized: bool = False):
 
     try:
         load_config()
+        logger.info(f"Microsoft Rewards 桌面助手 v{APP_VERSION} 启动...", "system")
         ensure_icon_files()
         web_entry = BUNDLE_DIR / "app" / "ui" / "web" / "index.html"
         if not web_entry.exists():
@@ -364,7 +365,7 @@ def launch_desktop_app(start_minimized: bool = False):
             if tray is not None:
                 tray.start()
             scheduler_daemon.start()
-            logger.info("Microsoft Rewards 桌面助手已就绪。", "system")
+            logger.info(f"Microsoft Rewards 桌面助手 v{APP_VERSION} 已就绪。", "system")
 
         webview.start(on_started, debug=False)
     finally:
@@ -387,10 +388,21 @@ def main():
     if args.dry_check:
         cfg = load_config()
         ensure_icon_files()
-        print(json.dumps({"ok": True, "accounts": len(cfg.get("accounts") or []), "active": cfg.get("active_account_id")}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "version": APP_VERSION,
+                    "accounts": len(cfg.get("accounts") or []),
+                    "active": cfg.get("active_account_id"),
+                },
+                ensure_ascii=False,
+            )
+        )
         return
 
     if args.silent_run:
+        logger.info(f"Microsoft Rewards 桌面助手 v{APP_VERSION} 后台静默调度启动...", "scheduler")
         if not args.force and _is_gui_already_running():
             logger.info("检测到桌面主程序已在运行，后台计划任务自动让位给内置调度器。", "scheduler")
             logger.close()

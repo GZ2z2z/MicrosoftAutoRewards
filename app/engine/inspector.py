@@ -23,7 +23,10 @@ from app.config import (
 from app.engine.browser import simulate_scroll, wait_for_document_ready
 from app.engine.rewards_api import (
     compute_missing_tasks,
+    countries_mismatch,
     fetch_getuserinfo_in_browser,
+    infer_web_country,
+    normalize_country_code,
     parse_getuserinfo_to_snapshot,
     parse_search_status_from_getuserinfo,
     save_web_cookies_from_driver,
@@ -223,6 +226,8 @@ class RewardsInspector:
                     totalPoints: 0,
                     streakDays: 0,
                     claimablePoints: 0,
+                    pageLang: (document.documentElement && document.documentElement.lang) || '',
+                    hasChineseUi: false,
                     activities: {
                         bingSearch: null,
                         dailySet: null,
@@ -231,6 +236,7 @@ class RewardsInspector:
                     }
                 };
                 const bodyText = (document.body && document.body.innerText) || '';
+                result.hasChineseUi = /(?:可用积分|每日活动|必应搜索|移动应用)/.test(bodyText);
                 const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
 
                 for (const b of btns) {
@@ -353,6 +359,8 @@ class RewardsInspector:
                     totalPoints: 0,
                     streakDays: 0,
                     claimablePoints: 0,
+                    pageLang: (document.documentElement && document.documentElement.lang) || '',
+                    hasChineseUi: false,
                     dailySetCards: [],
                     activities: {
                         bingSearch: null,
@@ -363,6 +371,7 @@ class RewardsInspector:
                 };
 
                 const bodyText = document.body.innerText || '';
+                result.hasChineseUi = /(?:可用积分|每日活动|必应搜索|移动应用)/.test(bodyText);
 
                 // 1. Account name from profile button or header
                 const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
@@ -1054,18 +1063,76 @@ class RewardsInspector:
                             completed=edge_tile["current"] >= edge_tile["target"],
                         )
 
+                    web_country = snapshot.mobile_checkin.web_country or infer_web_country(
+                        web_data=web_data,
+                        cards=snapshot.daily_set_cards + snapshot.earn_daily_cards + snapshot.punch_cards,
+                        search_max=snapshot.search.max_points,
+                        page_lang=str(extras.get("pageLang") or ""),
+                        has_chinese_ui=bool(extras.get("hasChineseUi")),
+                    )
+                    if web_country and not snapshot.mobile_checkin.web_country:
+                        snapshot.mobile_checkin.web_country = web_country
+
                     mob_tile = act.get("mobileApp")
-                    if mob_tile and not snapshot.mobile_checkin.available:
-                        snapshot.mobile_checkin = MobileCheckInStatus(
-                            available=True,
-                            current=mob_tile["current"],
-                            target=mob_tile["target"],
-                            streak_days=mob_tile.get("streak") or snapshot.mobile_checkin.streak_days,
-                            completed=mob_tile["current"] >= mob_tile["target"],
-                            oauth_ready=snapshot.mobile_checkin.oauth_ready,
-                            read_to_earn_current=snapshot.mobile_checkin.read_to_earn_current,
-                            read_to_earn_max=snapshot.mobile_checkin.read_to_earn_max,
-                        )
+                    if mob_tile:
+                        tile_cur = int(mob_tile["current"])
+                        tile_tgt = int(mob_tile["target"]) or 1
+                        tile_streak = int(mob_tile.get("streak") or mob_tile.get("days") or 0)
+                        tile_incomplete = tile_tgt > 0 and tile_cur < tile_tgt
+                        dapi_country = normalize_country_code(snapshot.mobile_checkin.dapi_country)
+                        dapi_done = bool(snapshot.mobile_checkin.dapi_completed)
+                        is_mismatch = countries_mismatch(web_country, dapi_country)
+
+                        if not snapshot.mobile_checkin.available:
+                            snapshot.mobile_checkin = MobileCheckInStatus(
+                                available=True,
+                                current=tile_cur,
+                                target=tile_tgt,
+                                streak_days=tile_streak or snapshot.mobile_checkin.streak_days,
+                                completed=not tile_incomplete,
+                                oauth_ready=snapshot.mobile_checkin.oauth_ready,
+                                read_to_earn_current=snapshot.mobile_checkin.read_to_earn_current,
+                                read_to_earn_max=snapshot.mobile_checkin.read_to_earn_max,
+                                dapi_completed=dapi_done,
+                                dapi_country=dapi_country,
+                                web_country=web_country,
+                                region_mismatch=bool(tile_incomplete and is_mismatch),
+                            )
+                        elif tile_incomplete and is_mismatch:
+                            # Cross-region mismatch (e.g. web=cn 0/1 vs DAPI=us 1/1):
+                            # DO NOT overwrite truthful incomplete web dashboard tile with DAPI success.
+                            snapshot.mobile_checkin = MobileCheckInStatus(
+                                available=True,
+                                current=tile_cur,
+                                target=tile_tgt,
+                                streak_days=tile_streak or snapshot.mobile_checkin.streak_days,
+                                completed=False,
+                                oauth_ready=snapshot.mobile_checkin.oauth_ready,
+                                read_to_earn_current=snapshot.mobile_checkin.read_to_earn_current,
+                                read_to_earn_max=snapshot.mobile_checkin.read_to_earn_max,
+                                dapi_completed=dapi_done,
+                                dapi_country=dapi_country,
+                                web_country=web_country,
+                                region_mismatch=True,
+                            )
+                        else:
+                            # Same region or unknown web market: preserve v2.2.0 DAPI lagging-tile protection.
+                            merged_cur = max(tile_cur, snapshot.mobile_checkin.current)
+                            merged_done = (not tile_incomplete) or snapshot.mobile_checkin.completed
+                            snapshot.mobile_checkin = MobileCheckInStatus(
+                                available=True,
+                                current=merged_cur,
+                                target=tile_tgt,
+                                streak_days=tile_streak or snapshot.mobile_checkin.streak_days,
+                                completed=merged_done,
+                                oauth_ready=snapshot.mobile_checkin.oauth_ready,
+                                read_to_earn_current=snapshot.mobile_checkin.read_to_earn_current,
+                                read_to_earn_max=snapshot.mobile_checkin.read_to_earn_max,
+                                dapi_completed=dapi_done,
+                                dapi_country=dapi_country,
+                                web_country=web_country,
+                                region_mismatch=False,
+                            )
 
                 snapshot.missing_tasks = compute_missing_tasks(snapshot)
                 snapshot.all_completed = len(snapshot.missing_tasks) == 0
@@ -1181,29 +1248,54 @@ class RewardsInspector:
             pass
 
         # Merge authoritative DAPI /dapi/me check-in & Read-to-Earn status in DOM fallback too,
-        # so lagging web dashboard tiles (e.g. US region) do not falsely report 0/1 after DAPI succeeds.
+        # so lagging same-region web dashboard tiles (e.g. US region) do not falsely report 0/1,
+        # while cross-region mismatches (e.g. web=cn 0/1 vs DAPI=us 1/1) remain truthfully 0/1.
         dapi_summary = None
         if oauth_ready and not (ev and ev.is_set()):
             dapi_summary = self._fetch_dapi_summary_best_effort(stop_event=ev)
 
+        web_country = infer_web_country(
+            cards=ds_cards + ed_cards + p_cards,
+            search_max=search_status.max_points,
+            page_lang=str(dash.get("pageLang") or ""),
+            has_chinese_ui=bool(dash.get("hasChineseUi")),
+            extra_texts=[bd.get("raw")] if isinstance(bd, dict) and bd.get("raw") else None,
+        )
+        dapi_country = normalize_country_code((dapi_summary or {}).get("country"))
+        dapi_done = bool(isinstance(dapi_summary, dict) and dapi_summary.get("checkin_completed"))
+
         if mob_tile or (isinstance(dapi_summary, dict) and dapi_summary.get("checkin_available")):
             tile_cur = int(mob_tile["current"]) if mob_tile else 0
             tile_tgt = int(mob_tile["target"]) if mob_tile else int((dapi_summary or {}).get("checkin_target") or 1)
+            tile_tgt = tile_tgt or 1
             tile_streak = int((mob_tile.get("days") or mob_tile.get("streak") or 0)) if mob_tile else 0
-            dapi_done = bool(isinstance(dapi_summary, dict) and dapi_summary.get("checkin_completed"))
             dapi_cur = int((dapi_summary or {}).get("checkin_current") or (1 if dapi_done else 0))
             dapi_streak = int((dapi_summary or {}).get("checkin_streak") or 0)
-            merged_cur = max(tile_cur, dapi_cur)
-            merged_done = (tile_tgt > 0 and merged_cur >= tile_tgt) or dapi_done
+            tile_incomplete = bool(mob_tile) and tile_tgt > 0 and tile_cur < tile_tgt
+            is_mismatch = countries_mismatch(web_country, dapi_country)
+
+            if tile_incomplete and is_mismatch:
+                merged_cur = tile_cur
+                merged_done = False
+                region_mismatch = True
+            else:
+                merged_cur = max(tile_cur, dapi_cur)
+                merged_done = (tile_tgt > 0 and merged_cur >= tile_tgt) or dapi_done
+                region_mismatch = False
+
             mob_status = MobileCheckInStatus(
                 available=True,
                 current=merged_cur,
-                target=tile_tgt or 1,
+                target=tile_tgt,
                 streak_days=tile_streak or dapi_streak,
                 completed=merged_done,
                 oauth_ready=oauth_ready or bool((dapi_summary or {}).get("oauth_ready")),
                 read_to_earn_current=int((dapi_summary or {}).get("read_to_earn_current") or 0),
                 read_to_earn_max=int((dapi_summary or {}).get("read_to_earn_max") or 0),
+                dapi_completed=dapi_done,
+                dapi_country=dapi_country,
+                web_country=web_country,
+                region_mismatch=region_mismatch,
             )
         else:
             mob_status = MobileCheckInStatus(
@@ -1211,6 +1303,10 @@ class RewardsInspector:
                 oauth_ready=oauth_ready,
                 read_to_earn_current=int((dapi_summary or {}).get("read_to_earn_current") or 0),
                 read_to_earn_max=int((dapi_summary or {}).get("read_to_earn_max") or 0),
+                dapi_completed=dapi_done,
+                dapi_country=dapi_country,
+                web_country=web_country,
+                region_mismatch=False,
             )
 
         snapshot = DailySnapshot(

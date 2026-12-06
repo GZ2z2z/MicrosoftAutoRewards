@@ -66,6 +66,10 @@ class MobileCheckInStatus:
     oauth_ready: bool = False
     read_to_earn_current: int = 0
     read_to_earn_max: int = 0
+    dapi_completed: bool = False
+    dapi_country: str = ""
+    web_country: str = ""
+    region_mismatch: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

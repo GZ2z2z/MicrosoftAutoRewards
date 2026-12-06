@@ -235,26 +235,40 @@ def _click_card_and_execute(driver, card: CardTask, return_url: str, stop_event=
 
         if not clicked and card.url:
             target_url = card.url
-            logger.info(f"直接打开任务链接: {target_url[:80]}", "daily")
+            logger.info(f"未命中卡片原生点击，兜底通过 window.open 打开任务链接: {target_url[:80]}", "daily")
             driver.execute_script("window.open(arguments[0], '_blank');", target_url)
 
         if human_sleep(3.2 if is_retry else 2.5, 4.2 if is_retry else 3.5, stop_event):
             return False
 
         new_windows = set(driver.window_handles) - initial_windows
+        switched_or_navigated = False
 
         if new_windows:
             tab = list(new_windows)[0]
             driver.switch_to.window(tab)
+            switched_or_navigated = True
         elif return_url not in (driver.current_url or ""):
-            pass
+            switched_or_navigated = True
         elif card.url:
+            logger.info(f"卡片点击未弹出新标签页，兜底通过 window.open 打开任务链接: {card.url[:80]}", "daily")
             driver.execute_script("window.open(arguments[0], '_blank');", card.url)
             if human_sleep(2.2, 3.0, stop_event):
                 return False
             new_windows = set(driver.window_handles) - initial_windows
             if new_windows:
                 driver.switch_to.window(list(new_windows)[0])
+                switched_or_navigated = True
+
+        if stop_event and stop_event.is_set():
+            return False
+
+        if switched_or_navigated:
+            try:
+                wait_for_document_ready(driver, timeout=12, stop_event=stop_event)
+            except Exception:
+                if stop_event and stop_event.is_set():
+                    return False
 
         if stop_event and stop_event.is_set():
             return False
@@ -409,6 +423,11 @@ def _execute_punchcard_subtask(driver, title: str, cta_href: str, punch_window: 
         if new_ws:
             try:
                 driver.switch_to.window(list(new_ws)[0])
+                try:
+                    wait_for_document_ready(driver, timeout=12, stop_event=stop_event)
+                except Exception:
+                    if stop_event and stop_event.is_set():
+                        return
                 solve_page_activities(driver, stop_event=stop_event)
                 if stop_event and stop_event.is_set():
                     return

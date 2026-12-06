@@ -10,9 +10,11 @@ import base64
 import ctypes
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -678,6 +680,239 @@ def _is_today_snapshot_dict(snap_dict: Optional[Dict[str, Any]]) -> bool:
     return ts.startswith(datetime.now().strftime("%Y-%m-%d"))
 
 
+_LOCALE_TO_COUNTRY: Dict[str, str] = {
+    "zhcn": "cn",
+    "zh-cn": "cn",
+    "zh_cn": "cn",
+    "zh-hans": "cn",
+    "zh-hans-cn": "cn",
+    "zhtw": "tw",
+    "zh-tw": "tw",
+    "zh_tw": "tw",
+    "zh-hant-tw": "tw",
+    "zhhk": "hk",
+    "zh-hk": "hk",
+    "zh_hk": "hk",
+    "zh-hant-hk": "hk",
+    "zhmo": "mo",
+    "zh-mo": "mo",
+    "zh_mo": "mo",
+    "enus": "us",
+    "en-us": "us",
+    "en_us": "us",
+    "engb": "gb",
+    "en-gb": "gb",
+    "en_gb": "gb",
+    "enuk": "gb",
+    "en-uk": "gb",
+    "enca": "ca",
+    "en-ca": "ca",
+    "en_ca": "ca",
+    "frca": "ca",
+    "fr-ca": "ca",
+    "enau": "au",
+    "en-au": "au",
+    "en_au": "au",
+    "ensg": "sg",
+    "en-sg": "sg",
+    "en_sg": "sg",
+    "zhsg": "sg",
+    "zh-sg": "sg",
+    "enin": "in",
+    "en-in": "in",
+    "en_in": "in",
+    "jajp": "jp",
+    "ja-jp": "jp",
+    "ja_jp": "jp",
+    "kokr": "kr",
+    "ko-kr": "kr",
+    "ko_kr": "kr",
+    "dede": "de",
+    "de-de": "de",
+    "de_de": "de",
+    "frfr": "fr",
+    "fr-fr": "fr",
+    "fr_fr": "fr",
+    "eses": "es",
+    "es-es": "es",
+    "es_es": "es",
+    "itit": "it",
+    "it-it": "it",
+    "it_it": "it",
+    "ptbr": "br",
+    "pt-br": "br",
+    "pt_br": "br",
+}
+
+_URL_MARKET_PARAM_RE = re.compile(
+    r"(?:[?&])(?:setmkt|mkt|cc)=([A-Za-z]{2}(?:[-_][A-Za-z]{2})?)(?:[&#]|$)",
+    re.IGNORECASE,
+)
+_COMPACT_MARKET_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z])(zhcn|enus|zhtw|zhhk|zhmo|jajp|kokr|engb|enuk|enca|enau|ensg|enin|dede|frfr|eses|itit|ptbr)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_CN_UI_MARKER_RE = re.compile(r"(?:必应搜索|可用积分|每日活动|移动应用|积分明细)")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def normalize_country_code(raw: Any) -> str:
+    """Normalize a 2-letter country code or locale tag (e.g. ZHCN, zh-CN, en-US) to lowercase country code."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in _LOCALE_TO_COUNTRY:
+        return _LOCALE_TO_COUNTRY[s]
+    if len(s) == 2 and s.isalpha():
+        return s
+    m = re.fullmatch(r"[a-z]{2}[-_]([a-z]{2})", s)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def countries_mismatch(web_country: Any, dapi_country: Any) -> bool:
+    """Return True only when both web_country and dapi_country are known and belong to different markets."""
+    wc = normalize_country_code(web_country)
+    dc = normalize_country_code(dapi_country)
+    if not wc or not dc:
+        return False
+    if wc == "uk":
+        wc = "gb"
+    if dc == "uk":
+        dc = "gb"
+    return wc != dc
+
+
+def _extract_country_from_text(text: Any) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    try:
+        decoded = urllib.parse.unquote(raw)
+    except Exception:
+        decoded = raw
+    m = _URL_MARKET_PARAM_RE.search(decoded)
+    if m:
+        code = normalize_country_code(m.group(1))
+        if code:
+            return code
+    m = _COMPACT_MARKET_TOKEN_RE.search(decoded)
+    if m:
+        code = normalize_country_code(m.group(1))
+        if code:
+            return code
+    return ""
+
+
+def infer_web_country(
+    web_data: Optional[Dict[str, Any]] = None,
+    cards: Optional[List[Any]] = None,
+    search_max: int = 0,
+    page_lang: str = "",
+    has_chinese_ui: bool = False,
+    extra_texts: Optional[List[Any]] = None,
+) -> str:
+    """
+    Infer the web Rewards dashboard market/country strictly from already-fetched
+    getuserinfo / DOM snapshot data (zero extra HTTP requests or probes).
+    Returns a lowercase 2-letter country code (e.g. 'cn', 'us', 'tw') or '' when unknown.
+    """
+    # 1. Explicit country/market fields inside getuserinfo JSON
+    if isinstance(web_data, dict):
+        dash = _extract_dashboard(web_data)
+        user_profile = dash.get("userProfile") if isinstance(dash.get("userProfile"), dict) else {}
+        profile_attrs = user_profile.get("attributes") if isinstance(user_profile.get("attributes"), dict) else {}
+        user_status = dash.get("userStatus") if isinstance(dash.get("userStatus"), dict) else {}
+        for cand in (
+            profile_attrs.get("country"),
+            user_profile.get("country"),
+            user_profile.get("market"),
+            user_status.get("country"),
+            user_status.get("market"),
+            dash.get("country"),
+            dash.get("market"),
+            dash.get("locale"),
+            web_data.get("country"),
+            web_data.get("market"),
+            web_data.get("locale"),
+        ):
+            code = normalize_country_code(cand)
+            if code:
+                return code
+
+        # Inspect pcSearch counter names / offerIds
+        counters = user_status.get("counters") if isinstance(user_status.get("counters"), dict) else {}
+        for item in counters.get("pcSearch") or []:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+            for txt in (item.get("offerId"), item.get("name"), attrs.get("offerid"), item.get("destinationUrl")):
+                code = _extract_country_from_text(txt)
+                if code:
+                    return code
+
+        # Inspect promotions in getuserinfo
+        raw_daily = _pick_today_daily_set(dash.get("dailySetPromotions") or {})
+        raw_more = dash.get("morePromotions") if isinstance(dash.get("morePromotions"), list) else []
+        for promo in list(raw_daily) + list(raw_more):
+            if not isinstance(promo, dict):
+                continue
+            attrs = promo.get("attributes") if isinstance(promo.get("attributes"), dict) else {}
+            for txt in (
+                promo.get("offerId"),
+                promo.get("name"),
+                promo.get("destinationUrl"),
+                attrs.get("destination"),
+            ):
+                code = _extract_country_from_text(txt)
+                if code:
+                    return code
+
+    # 2. CardTask or card-dict offer_id / url market markers (e.g. ZHCN, ENUS, ZHTW, mkt=zh-CN)
+    card_titles: List[str] = []
+    if cards:
+        for c in cards:
+            if isinstance(c, CardTask):
+                offer_id = c.offer_id
+                url = c.url
+                title = c.title
+            elif isinstance(c, dict):
+                offer_id = c.get("offer_id") or c.get("offerId") or ""
+                url = c.get("url") or c.get("destinationUrl") or ""
+                title = c.get("title") or ""
+            else:
+                continue
+            if title:
+                card_titles.append(str(title))
+            for txt in (offer_id, url):
+                code = _extract_country_from_text(txt)
+                if code:
+                    return code
+
+    # 3. CN heuristic: PC search max == 60 (CN Level 2 cap) paired with Chinese UI / CN signals
+    page_lang_norm = normalize_country_code(page_lang)
+    cn_marker_in_extras = any(
+        _CN_UI_MARKER_RE.search(str(t or "")) for t in (extra_texts or []) if t
+    )
+    has_cjk_title = any(_CJK_CHAR_RE.search(t) for t in card_titles)
+    if _safe_int(search_max, 0) == 60 and page_lang_norm not in (
+        "tw", "hk", "mo", "us", "gb", "ca", "au", "jp", "kr",
+    ):
+        if page_lang_norm == "cn" or has_chinese_ui or cn_marker_in_extras or (has_cjk_title and page_lang_norm == ""):
+            return "cn"
+
+    # 4. Page lang fallback when consistent with search cap
+    if page_lang_norm == "cn" and _safe_int(search_max, 0) in (0, 15, 30, 60):
+        return "cn"
+    if page_lang_norm == "us" and _safe_int(search_max, 0) != 60:
+        return "us"
+    if page_lang_norm and page_lang_norm not in ("cn", "us"):
+        return page_lang_norm
+
+    return ""
+
+
 def compute_missing_tasks(snapshot: DailySnapshot) -> List[str]:
     missing: List[str] = []
     if snapshot.daily_set_current < snapshot.daily_set_target or any(
@@ -694,7 +929,14 @@ def compute_missing_tasks(snapshot: DailySnapshot) -> List[str]:
         missing.append(f"日常任务 ({snapshot.earn_daily_points_current}/{snapshot.earn_daily_points_max})")
 
     if snapshot.mobile_checkin.available and not snapshot.mobile_checkin.completed:
-        missing.append(f"移动应用签到 ({snapshot.mobile_checkin.current}/{snapshot.mobile_checkin.target})")
+        if snapshot.mobile_checkin.region_mismatch and snapshot.mobile_checkin.dapi_completed:
+            dc = (snapshot.mobile_checkin.dapi_country or "DAPI").upper()
+            wc = (snapshot.mobile_checkin.web_country or "官网").upper()
+            missing.append(
+                f"移动应用签到 ({snapshot.mobile_checkin.current}/{snapshot.mobile_checkin.target} · {dc}/{wc}跨区未同步)"
+            )
+        else:
+            missing.append(f"移动应用签到 ({snapshot.mobile_checkin.current}/{snapshot.mobile_checkin.target})")
 
     if snapshot.edge_browse.available and not snapshot.edge_browse.completed:
         missing.append(f"Edge 浏览 ({snapshot.edge_browse.current_min}/{snapshot.edge_browse.target_min} 分钟)")
@@ -841,35 +1083,75 @@ def parse_getuserinfo_to_snapshot(
     except Exception:
         pass
 
+    web_country = infer_web_country(
+        web_data=web_data,
+        cards=ds_cards + ed_cards + p_cards,
+        search_max=search_status.max_points,
+    )
+    prev_mob = (
+        prev_today.get("mobile_checkin")
+        if (prev_today and isinstance(prev_today.get("mobile_checkin"), dict))
+        else None
+    )
+    if not web_country and prev_mob:
+        web_country = normalize_country_code(prev_mob.get("web_country"))
+
     if isinstance(dapi_summary, dict):
+        dapi_country = normalize_country_code(dapi_summary.get("country"))
         mob_cur = _safe_int(dapi_summary.get("checkin_current"), 0)
         mob_tgt = _safe_int(dapi_summary.get("checkin_target"), 1) or 1
         mob_avail = bool(dapi_summary.get("checkin_available", True))
-        mob_done = bool(dapi_summary.get("checkin_completed")) or (mob_avail and mob_cur >= mob_tgt)
+        dapi_done = bool(dapi_summary.get("checkin_completed")) or (mob_avail and mob_cur >= mob_tgt)
+        mob_done = dapi_done
+        region_mismatch = False
+        mob_streak = _safe_int(dapi_summary.get("checkin_streak"), 0)
+
+        # Preserve truthful incomplete web tile if same-day prev_snapshot already proved cross-region mismatch
+        if prev_mob and prev_mob.get("available"):
+            pm_cur = _safe_int(prev_mob.get("current"), 0)
+            pm_tgt = _safe_int(prev_mob.get("target"), 1) or 1
+            if pm_tgt > 0 and pm_cur < pm_tgt and countries_mismatch(web_country, dapi_country):
+                mob_cur = pm_cur
+                mob_tgt = pm_tgt
+                mob_done = False
+                region_mismatch = True
+                mob_streak = _safe_int(prev_mob.get("streak_days"), 0) or mob_streak
+
         mob_status = MobileCheckInStatus(
             available=mob_avail,
             current=mob_cur,
             target=mob_tgt,
-            streak_days=_safe_int(dapi_summary.get("checkin_streak"), 0),
+            streak_days=mob_streak,
             completed=mob_done,
             oauth_ready=bool(dapi_summary.get("oauth_ready", oauth_ready)),
             read_to_earn_current=_safe_int(dapi_summary.get("read_to_earn_current"), 0),
             read_to_earn_max=_safe_int(dapi_summary.get("read_to_earn_max"), 0),
+            dapi_completed=dapi_done,
+            dapi_country=dapi_country,
+            web_country=web_country,
+            region_mismatch=region_mismatch,
         )
-    elif prev_today and isinstance(prev_today.get("mobile_checkin"), dict):
-        pm = prev_today["mobile_checkin"]
+    elif prev_mob:
         mob_status = MobileCheckInStatus(
-            available=bool(pm.get("available", False)),
-            current=_safe_int(pm.get("current"), 0),
-            target=_safe_int(pm.get("target"), 1) or 1,
-            streak_days=_safe_int(pm.get("streak_days"), 0),
-            completed=bool(pm.get("completed", False)),
-            oauth_ready=oauth_ready or bool(pm.get("oauth_ready", False)),
-            read_to_earn_current=_safe_int(pm.get("read_to_earn_current"), 0),
-            read_to_earn_max=_safe_int(pm.get("read_to_earn_max"), 0),
+            available=bool(prev_mob.get("available", False)),
+            current=_safe_int(prev_mob.get("current"), 0),
+            target=_safe_int(prev_mob.get("target"), 1) or 1,
+            streak_days=_safe_int(prev_mob.get("streak_days"), 0),
+            completed=bool(prev_mob.get("completed", False)),
+            oauth_ready=oauth_ready or bool(prev_mob.get("oauth_ready", False)),
+            read_to_earn_current=_safe_int(prev_mob.get("read_to_earn_current"), 0),
+            read_to_earn_max=_safe_int(prev_mob.get("read_to_earn_max"), 0),
+            dapi_completed=bool(prev_mob.get("dapi_completed", False)),
+            dapi_country=normalize_country_code(prev_mob.get("dapi_country")),
+            web_country=web_country or normalize_country_code(prev_mob.get("web_country")),
+            region_mismatch=bool(prev_mob.get("region_mismatch", False)),
         )
     else:
-        mob_status = MobileCheckInStatus(available=False, oauth_ready=oauth_ready)
+        mob_status = MobileCheckInStatus(
+            available=False,
+            oauth_ready=oauth_ready,
+            web_country=web_country,
+        )
 
     # 9. Claimable points (trust explicit dash value including 0; preserve same-day web value only if omitted)
     if "claimablePoints" in dash and dash.get("claimablePoints") is not None:

@@ -367,8 +367,100 @@ def _save_account_status(
                 continue
             payload[k] = v
 
+    if (
+        snapshot is not None
+        and snapshot.mobile_checkin.region_mismatch
+        and snapshot.mobile_checkin.dapi_completed
+    ):
+        payload["mobile_geo_blocked"] = True
+        payload.setdefault("mobile_attempted_date", today_str)
+
     atomic_write_json(get_status_file(account_id), payload)
     return payload
+
+
+def _log_mobile_region_mismatch_if_any(snapshot: Optional[DailySnapshot]) -> None:
+    if snapshot is None:
+        return
+    mc = snapshot.mobile_checkin
+    if mc.region_mismatch and mc.dapi_completed and not mc.completed:
+        logger.warn(
+            f"移动应用签到跨区未同步：DAPI({mc.dapi_country or 'unknown'}) 已签到，"
+            f"但与官网区域({mc.web_country or 'unknown'})跨区不同步，官网仍显示 {mc.current}/{mc.target}；"
+            "已标记区域同步限制，避免后台仅因此项无意义循环补跑。",
+            "mobile",
+        )
+
+
+def _try_align_cross_region_heartbeat(
+    account: Dict[str, Any],
+    inspector: RewardsInspector,
+    snapshot: Optional[DailySnapshot],
+    stop_event: Optional[threading.Event] = None,
+    attempted_countries: Optional[Set[str]] = None,
+) -> Tuple[Optional[DailySnapshot], bool]:
+    """
+    When a live web snapshot shows cross-region mobile check-in mismatch (e.g. web=cn 0/1
+    vs DAPI=us completed), issue AT MOST ONE browser-free SAAndroid type=103 heartbeat
+    aligned to `web_country`. If it earns points (heartbeat_p > 0), reload snapshot once
+    to verify 1/1.
+    """
+    if snapshot is None or (stop_event and stop_event.is_set()):
+        return snapshot, False
+    mc = snapshot.mobile_checkin
+    wc = (mc.web_country or "").strip().lower()
+    dc = (mc.dapi_country or "").strip().lower()
+    if not (
+        mc.available
+        and not mc.completed
+        and mc.region_mismatch
+        and mc.dapi_completed
+        and wc
+        and dc
+        and wc != dc
+    ):
+        return snapshot, False
+    tried = attempted_countries if attempted_countries is not None else set()
+    if wc in tried:
+        return snapshot, False
+    tried.add(wc)
+
+    logger.info(
+        f"检测到官网 ({wc}) 与 DAPI ({dc}) 跨区未同步 ({mc.current}/{mc.target})，"
+        "正在纯 HTTP 定向补发一次移动连续心跳...",
+        "mobile",
+    )
+    try:
+        hb_res = run_mobile_checkin(
+            driver=None,
+            inspector=None,
+            account=account,
+            stop_event=stop_event,
+            skip_read_to_earn=True,
+            fallback_country=wc,
+            force_heartbeat=True,
+        )
+    except Exception as e:
+        logger.warn(f"跨区移动连续心跳补发异常: {e}", "mobile")
+        return snapshot, False
+
+    if stop_event and stop_event.is_set():
+        return snapshot, False
+
+    hb_p = int((hb_res or {}).get("heartbeat_p") or 0)
+    if hb_p > 0:
+        logger.info(
+            f"跨区移动连续心跳补发实增 +{hb_p} 分，正在刷新官网快照确认 1/1...",
+            "mobile",
+        )
+        try:
+            refreshed = inspector.fetch_full_snapshot(save_cache=True, force_reload=True)
+            if refreshed is not None:
+                return refreshed, True
+        except Exception as e:
+            logger.warn(f"补发心跳后刷新快照失败: {e}", "inspector")
+        return snapshot, True
+    return snapshot, False
 
 
 def _resolve_inspect_browser_mode(b_cfg: Dict[str, Any], headless: Optional[bool]) -> str:
@@ -778,15 +870,30 @@ class RewardsOrchestrator:
                 logger.warn("用户已手动停止实时检测，跳过状态写入。", "system")
                 return None
 
+            aligned_ok = False
+            if (cfg.get("tasks") or {}).get("mobile_checkin", True):
+                snap, aligned_ok = _try_align_cross_region_heartbeat(
+                    account,
+                    inspector,
+                    snap,
+                    stop_event=self._stop_event,
+                )
+            if self._stop_event.is_set():
+                logger.warn("用户已手动停止实时检测，跳过状态写入。", "system")
+                return None
+
+            inspect_extra_flags = {"mobile_geo_blocked": False} if (aligned_ok and snap and snap.mobile_checkin.completed) else None
             save_web_cookies_from_driver(driver, account, stop_event=self._stop_event)
             _save_account_status(
                 acc_id,
                 snap,
                 gained=None,
+                extra_flags=inspect_extra_flags,
                 increment_attempt=False,
                 update_last_attempt=False,
                 max_daily_attempts=max_daily_attempts,
             )
+            _log_mobile_region_mismatch_if_any(snap)
             edge_txt = (
                 f"{snap.edge_browse.current_min}/{snap.edge_browse.target_min} 分钟"
                 if snap.edge_browse.available
@@ -1018,6 +1125,13 @@ class RewardsOrchestrator:
             mobile_needs_browser_bootstrap = False
             mobile_handled_in_phase0 = False
             pre_phase0_points: Optional[int] = None
+            aligned_hb_countries: Set[str] = set()
+            cached_mob = (
+                (cached_snap.get("mobile_checkin") or {})
+                if isinstance(cached_snap, dict) and isinstance(cached_snap.get("mobile_checkin"), dict)
+                else {}
+            )
+            cached_web_country = str(cached_mob.get("web_country") or "").strip().lower()
 
             # ---------------------------------------------------------------
             # Phase 0: Browser-free Mobile Check-in & Read-to-Earn (BEFORE Edge)
@@ -1031,14 +1145,27 @@ class RewardsOrchestrator:
                     prev_status.get("date") == today_str
                     and prev_status.get("mobile_attempted_date") == today_str
                 )
-                cached_mob_completed = bool(
-                    cached_is_today and ((cached_snap or {}).get("mobile_checkin") or {}).get("completed")
+                cached_mob_completed = bool(cached_is_today and cached_mob.get("completed"))
+                cached_mob_dapi_done = bool(cached_is_today and cached_mob.get("dapi_completed"))
+                cached_mob_region_mismatch = bool(cached_is_today and cached_mob.get("region_mismatch"))
+                cached_mob_incomplete_today = bool(
+                    cached_is_today and cached_mob.get("available") and not cached_mob.get("completed")
+                )
+                force_hb_phase0 = bool(
+                    cached_mob_region_mismatch
+                    or cached_mob_incomplete_today
+                    or (explicit_single and not cached_mob_completed)
                 )
 
                 if not explicit_single and cached_mob_completed and mob_read_checked:
                     logger.success("移动应用每日签到与阅读任务今日已完成，零开销跳过。", "mobile")
                     mobile_handled_in_phase0 = True
-                elif not explicit_single and mob_attempted_today and prev_status.get("mobile_geo_blocked"):
+                elif (
+                    not explicit_single
+                    and mob_attempted_today
+                    and prev_status.get("mobile_geo_blocked")
+                    and (mob_read_checked or not cached_mob_dapi_done)
+                ):
                     logger.info(
                         "今日已检查移动应用 DAPI 签到（受区域同步限制），跳过重复执行。",
                         "mobile",
@@ -1074,6 +1201,8 @@ class RewardsOrchestrator:
                         skip_read_to_earn=(mob_read_checked and not explicit_single),
                         read_delay_min=read_delay_min,
                         read_delay_max=read_delay_max,
+                        fallback_country=cached_web_country,
+                        force_heartbeat=force_hb_phase0,
                     )
 
                     if mob_res.get("needs_oauth_bootstrap"):
@@ -1081,11 +1210,19 @@ class RewardsOrchestrator:
                         logger.info("移动签到 OAuth 尚未初始化，将在打开 Edge 浏览器后自动完成首次授权。", "mobile")
                     else:
                         mobile_handled_in_phase0 = True
-                        if not mob_res.get("skipped"):
+                        hb_p = int(mob_res.get("heartbeat_p") or 0)
+                        hb_country = str(mob_res.get("heartbeat_country") or "").strip().lower()
+                        for att_c in mob_res.get("attempted_heartbeat_countries") or []:
+                            c_norm = str(att_c or "").strip().lower()
+                            if c_norm:
+                                aligned_hb_countries.add(c_norm)
+                        if hb_p > 0 and hb_country:
+                            aligned_hb_countries.add(hb_country)
+                        if not mob_res.get("skipped") or hb_p > 0:
                             did_work = True
                         if not self._stop_event.is_set() and not mob_res.get("error"):
                             extra_flags["mobile_attempted_date"] = today_str
-                            extra_flags["mobile_geo_blocked"] = bool(mob_res.get("geo_blocked"))
+                            extra_flags["mobile_geo_blocked"] = False if hb_p > 0 else bool(mob_res.get("geo_blocked"))
                             if mob_res.get("read_to_earn_checked"):
                                 extra_flags["mobile_read_checked_date"] = today_str
 
@@ -1106,7 +1243,12 @@ class RewardsOrchestrator:
 
                             logger.set_progress(True, "verify", 90, "正在通过轻量化 API 同步移动签到结果...", acc_id)
                             try:
+                                api_prev = None
+                                if hb_p > 0 and isinstance(cached_snap, dict):
+                                    # Clear stale 0/1 mobile_checkin so fresh heartbeat_p > 0 is not masked
+                                    api_prev = {k: v for k, v in cached_snap.items() if k != "mobile_checkin"}
                                 end_snapshot = ApiRewardsInspector(account).fetch_full_snapshot(
+                                    prev_snapshot=api_prev,
                                     save_cache=True,
                                     stop_event=self._stop_event,
                                 )
@@ -1140,6 +1282,7 @@ class RewardsOrchestrator:
                                 update_last_attempt=record_attempt,
                                 max_daily_attempts=max_daily_attempts,
                             )
+                            _log_mobile_region_mismatch_if_any(end_snapshot)
                             if end_snapshot is not None:
                                 return end_snapshot.to_dict()
                             return load_cached_snapshot(acc_id) or mob_res
@@ -1296,6 +1439,31 @@ class RewardsOrchestrator:
                     max_daily_attempts=max_daily_attempts,
                 )
                 return None
+
+            # Cross-region mobile heartbeat auto-alignment (at most 1 browser-free type=103 if web still 0/1)
+            if "mobile_checkin" in run_set and not mobile_needs_browser_bootstrap and not self._stop_event.is_set():
+                pre_snap, aligned_ok = _try_align_cross_region_heartbeat(
+                    account,
+                    inspector,
+                    pre_snap,
+                    stop_event=self._stop_event,
+                    attempted_countries=aligned_hb_countries,
+                )
+                if aligned_ok:
+                    did_work = True
+                    extra_flags["mobile_geo_blocked"] = False
+                if self._stop_event.is_set():
+                    logger.warn("用户已手动停止任务，保留当日状态。", "system")
+                    _save_account_status(
+                        acc_id,
+                        None,
+                        gained=None,
+                        extra_flags=extra_flags,
+                        update_last_attempt=False,
+                        max_daily_attempts=max_daily_attempts,
+                    )
+                    return None
+
             start_points = pre_phase0_points if pre_phase0_points is not None else pre_snap.total_points
             logger.info(
                 f"任务前快照 | 积分: {pre_snap.total_points} | 连胜: {pre_snap.streak_days} 天 | "
@@ -1334,6 +1502,8 @@ class RewardsOrchestrator:
                     skip_read_to_earn=(mob_read_checked and not explicit_single),
                     read_delay_min=read_delay_min,
                     read_delay_max=read_delay_max,
+                    fallback_country=pre_snap.mobile_checkin.web_country or cached_web_country,
+                    force_heartbeat=bool(pre_snap.mobile_checkin.available and not pre_snap.mobile_checkin.completed),
                 )
                 if not mob_res.get("skipped"):
                     did_work = True
@@ -1546,6 +1716,7 @@ class RewardsOrchestrator:
                 update_last_attempt=record_attempt,
                 max_daily_attempts=max_daily_attempts,
             )
+            _log_mobile_region_mismatch_if_any(end_snapshot)
 
             if end_snapshot.all_completed:
                 logger.success(

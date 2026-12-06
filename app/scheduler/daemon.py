@@ -200,25 +200,47 @@ def _sleep_interruptible(total_seconds: float, stop_event: Optional[threading.Ev
                 return True
 
 
-def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = False) -> bool:
+def _should_run_account_now(
+    account_id: str,
+    sched_cfg: dict,
+    force: bool = False,
+    retry_only: bool = False,
+    now: Optional[datetime] = None,
+) -> bool:
     if orchestrator.is_account_logging_in(account_id):
         return False
     if force:
         return True
-    if is_account_completed_today(account_id):
-        return False
 
-    now = datetime.now()
-    eff_h, eff_m = get_effective_start_time(sched_cfg, today=now.date())
-    if (now.hour, now.minute) < (eff_h, eff_m):
-        return False
-
+    cur = now or datetime.now()
+    today_str = cur.date().isoformat()
     st = load_account_status(account_id)
-    today_str = now.date().isoformat()
-    max_attempts = _safe_int(sched_cfg.get("max_daily_attempts", MAX_DAILY_RUNS_PER_ACCOUNT), MAX_DAILY_RUNS_PER_ACCOUNT, 1, 10)
     is_today_status = st.get("date") == today_str
+
+    if now is None:
+        if is_account_completed_today(account_id):
+            return False
+    elif is_today_status and bool(st.get("completed")):
+        return False
+
+    eff_h, eff_m = get_effective_start_time(sched_cfg, today=cur.date())
+    if (cur.hour, cur.minute) < (eff_h, eff_m):
+        return False
+
+    max_attempts = _safe_int(
+        sched_cfg.get("max_daily_attempts", MAX_DAILY_RUNS_PER_ACCOUNT),
+        MAX_DAILY_RUNS_PER_ACCOUNT,
+        1,
+        10,
+    )
     attempts = _safe_int(st.get("daily_attempts", 0), 0, 0, 100) if is_today_status else 0
     if is_today_status and attempts >= max_attempts:
+        return False
+
+    # Under launch protection (auto_run_on_launch=False after scheduled time), skip
+    # accounts that have not done their initial run yet (daily_attempts == 0), while
+    # still allowing cooldown-ready retry runs (daily_attempts >= 1).
+    if retry_only and (not is_today_status or attempts < 1):
         return False
 
     missing = st.get("missing_tasks") or []
@@ -234,12 +256,15 @@ def _should_run_account_now(account_id: str, sched_cfg: dict, force: bool = Fals
     if is_today_status and attempts > 0 and last_attempt:
         try:
             dt = datetime.strptime(last_attempt, "%Y-%m-%d %H:%M:%S")
-            elapsed_min = (now - dt).total_seconds() / 60.0
+            elapsed_min = (cur - dt).total_seconds() / 60.0
             retry_min = _safe_int(sched_cfg.get("retry_interval_min", 60), 60, 10, 1440)
             if elapsed_min < retry_min:
                 return False
         except Exception:
-            pass
+            if retry_only:
+                return False
+    elif retry_only:
+        return False
     return True
 
 
@@ -259,11 +284,15 @@ def run_scheduled_cycle(
     force: bool = False,
     quiet_when_idle: bool = False,
     stop_event: Optional[threading.Event] = None,
+    retry_only: bool = False,
+    now: Optional[datetime] = None,
 ) -> int:
     """
     Execute scheduled tasks for all enabled accounts whose daily tasks are not yet completed.
     Applies randomized inter-account cooldown gaps on shared IP and honors stop_event
     and scheduler_daemon.cancel_active_cycle() immediately.
+    When `retry_only=True`, only accounts that have already attempted once today
+    (`daily_attempts >= 1`) and whose retry cooldown has elapsed are eligible.
     Returns 0 on normal completion/idle, 1 on network unavailability.
     """
     cfg = load_config()
@@ -278,10 +307,14 @@ def run_scheduled_cycle(
         return 0
 
     accounts = [a for a in (cfg.get("accounts") or []) if a.get("enabled", True)]
-    pending_accounts = [a for a in accounts if _should_run_account_now(a["id"], sched, force=force)]
+    pending_accounts = [
+        a
+        for a in accounts
+        if _should_run_account_now(a["id"], sched, force=force, retry_only=retry_only, now=now)
+    ]
     if not pending_accounts:
         if not quiet_when_idle:
-            today_str = date.today().isoformat()
+            today_str = (now.date() if now is not None else date.today()).isoformat()
             max_attempts = _safe_int(
                 sched.get("max_daily_attempts", MAX_DAILY_RUNS_PER_ACCOUNT),
                 MAX_DAILY_RUNS_PER_ACCOUNT,
@@ -364,7 +397,13 @@ def run_scheduled_cycle(
                 detail=f"定时执行账号 {acc_label}...",
                 account_id=acc["id"],
             )
-            logger.info(f"定时调度触发账号 【{acc.get('email', acc['id'])}】 自动打卡...", "scheduler")
+            if retry_only:
+                logger.info(
+                    f"定时调度（启动保护模式）接管冷却到期的补跑账号 【{acc.get('email', acc['id'])}】...",
+                    "scheduler",
+                )
+            else:
+                logger.info(f"定时调度触发账号 【{acc.get('email', acc['id'])}】 自动打卡...", "scheduler")
             if hasattr(orchestrator, "_last_run_skipped"):
                 orchestrator._last_run_skipped = False
             run_kwargs: Dict[str, Any] = {"account_id": acc["id"], "silent": True}
@@ -482,22 +521,32 @@ class DailySchedulerDaemon:
         self._launch_skipped_date = None
         return False
 
-    def should_skip_scheduled_tick(
-        self,
-        sched_cfg: Optional[Dict[str, Any]],
-        now: Optional[datetime] = None,
-    ) -> bool:
-        """Return True when the daemon tick should stay idle (launch-skip or manual cancel)."""
+    def is_manually_canceled_today(self, now: Optional[datetime] = None) -> bool:
+        """Return True when the user manually clicked Stop today (skips all auto runs until tomorrow)."""
         cur = now or datetime.now()
         today_str = cur.date().isoformat()
-        sched = sched_cfg or {}
-
         with self._cycle_state_lock:
             if self._manual_cancel_date:
                 if self._manual_cancel_date != today_str:
                     self._manual_cancel_date = None
-                else:
-                    return True
+                    return False
+                return True
+        return False
+
+    def is_launch_skip_active(
+        self,
+        sched_cfg: Optional[Dict[str, Any]],
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """
+        Return True when launch-time protection is active today (`auto_run_on_launch=False`
+        and GUI launched past today's effective start time). Under launch protection, accounts
+        that haven't had their initial run (`daily_attempts == 0`) are skipped while cooldown-ready
+        retry accounts (`daily_attempts >= 1`) are still automatically taken over.
+        """
+        cur = now or datetime.now()
+        today_str = cur.date().isoformat()
+        sched = sched_cfg or {}
 
         if self._launch_skipped_date:
             if self._launch_skipped_date != today_str:
@@ -512,6 +561,19 @@ class DailySchedulerDaemon:
                 else:
                     return True
 
+        return False
+
+    def should_skip_scheduled_tick(
+        self,
+        sched_cfg: Optional[Dict[str, Any]],
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Return True when the daemon tick has launch-skip or manual-cancel protection active."""
+        cur = now or datetime.now()
+        if self.is_manually_canceled_today(now=cur):
+            return True
+        if self.is_launch_skip_active(sched_cfg, now=cur):
+            return True
         return False
 
     def start(self):
@@ -529,7 +591,7 @@ class DailySchedulerDaemon:
             self._thread.start()
         if launch_skipped:
             logger.info(
-                "桌面端内置定时调度器已就绪（今日计划时间已过，已启用启动保护不会自动补跑；如需立即运行请点击“开始全套任务”）。",
+                "桌面端内置定时调度器已就绪（今日计划时间已过，启动保护已跳过尚未首跑的账号，但仍会自动接管冷却到期的补跑任务；如需立即运行全部请点击“开始全套任务”）。",
                 "scheduler",
             )
         else:
@@ -543,6 +605,36 @@ class DailySchedulerDaemon:
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
+    def _check_and_run(
+        self,
+        cfg: Optional[Dict[str, Any]] = None,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """
+        Execute one scheduler daemon tick:
+        - Manual cancel today -> skip ALL accounts (initial and retry).
+        - Launch protection active -> skip initial-run accounts (daily_attempts == 0),
+          but still run cooldown-ready retry accounts (daily_attempts >= 1) so GUI and
+          Windows Task Scheduler never deadlock.
+        - Otherwise -> run all eligible accounts.
+        """
+        cur_cfg = cfg if cfg is not None else load_config()
+        sched = cur_cfg.get("schedule") or {}
+        if not sched.get("enabled", True) or orchestrator.is_running:
+            return 0
+        if self.is_manually_canceled_today(now=now):
+            return 0
+        retry_only = self.is_launch_skip_active(sched, now=now)
+        run_kwargs: Dict[str, Any] = {
+            "force": False,
+            "quiet_when_idle": True,
+            "stop_event": self._stop_event,
+            "retry_only": retry_only,
+        }
+        if now is not None:
+            run_kwargs["now"] = now
+        return run_scheduled_cycle(**run_kwargs)
+
     def _loop(self):
         # Initial 8s grace delay on startup
         if self._stop_event.wait(8.0):
@@ -550,16 +642,9 @@ class DailySchedulerDaemon:
         while not self._stop_event.is_set():
             wait_sec = POLL_INTERVAL_SECONDS
             try:
-                cfg = load_config()
-                sched = cfg.get("schedule") or {}
-                if (
-                    sched.get("enabled", True)
-                    and not orchestrator.is_running
-                    and not self.should_skip_scheduled_tick(sched)
-                ):
-                    code = run_scheduled_cycle(force=False, quiet_when_idle=True, stop_event=self._stop_event)
-                    if code == 1:
-                        wait_sec = OFFLINE_BACKOFF_SECONDS
+                code = self._check_and_run()
+                if code == 1:
+                    wait_sec = OFFLINE_BACKOFF_SECONDS
             except Exception as e:
                 logger.warn(f"定时调度循环异常: {e}", "scheduler")
             if self._stop_event.wait(wait_sec):

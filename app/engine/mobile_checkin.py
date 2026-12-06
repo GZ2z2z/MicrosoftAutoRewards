@@ -528,6 +528,45 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _country_from_language_tag(lang: Any) -> str:
+    """
+    Extract a lowercase 2-letter country code ONLY when a BCP-47 language tag
+    includes an explicit 2-letter region subtag (e.g. 'zh-CN' -> 'cn',
+    'zh-TW' -> 'tw', 'en-US' -> 'us', 'zh-Hans-CN' -> 'cn').
+    Bare language tags ('en', 'zh') or script-only tags ('zh-hans') return ''.
+    """
+    raw = str(lang or "").strip()
+    if not raw:
+        return ""
+    parts = [p for p in re.split(r"[-_]", raw) if p]
+    if len(parts) < 2:
+        return ""
+    last = parts[-1]
+    if len(last) == 2 and last.isalpha():
+        return last.lower()
+    return ""
+
+
+def _resolve_aligned_country(
+    dapi_country: str,
+    fallback_country: str = "",
+    profile_language_country: str = "",
+) -> str:
+    """
+    Pick AT MOST ONE aligned country candidate when DAPI country differs from the
+    known web snapshot market or profile.attributes.language region subtag.
+    """
+    dc = (dapi_country or "").strip().lower()
+    dc_cmp = "gb" if dc == "uk" else dc
+    for cand in (fallback_country, profile_language_country):
+        c = (cand or "").strip().lower()
+        if len(c) == 2 and c.isalpha():
+            c_cmp = "gb" if c == "uk" else c
+            if c_cmp != dc_cmp:
+                return c
+    return ""
+
+
 def _parse_dapi_me_summary(me_data: Dict[str, Any], oauth_ready: bool = True) -> Dict[str, Any]:
     """Parse /dapi/me payload into structured country, check-in, and Read-to-Earn fields."""
     resp_obj = me_data.get("response") if isinstance(me_data.get("response"), dict) else me_data
@@ -541,6 +580,12 @@ def _parse_dapi_me_summary(me_data: Dict[str, Any], oauth_ready: bool = True) ->
         or resp_obj.get("country")
         or "cn"
     ).strip().lower() or "cn"
+    profile_language = str(
+        profile_attrs.get("language")
+        or resp_obj.get("language")
+        or ""
+    ).strip()
+    profile_language_country = _country_from_language_tag(profile_language)
 
     balance = _safe_int(resp_obj.get("balance"), 0)
     promos = resp_obj.get("promotions") or []
@@ -577,20 +622,31 @@ def _parse_dapi_me_summary(me_data: Dict[str, Any], oauth_ready: bool = True) ->
             if _is_same_local_date(lu) or str(attrs.get("complete", "")).lower() == "true":
                 checkin_done = True
 
-        if "readarticle" in offer_id.lower() or "readarticle" in name.lower():
+        if "readarticle" in offer_id.lower():
             read_found = True
             if offer_id and not read_offer_id:
                 read_offer_id = offer_id
             p_cur = _safe_int(attrs.get("progress"), 0)
             p_max = _safe_int(attrs.get("max"), 0)
+            lu = str(attrs.get("last_updated") or "").strip()
+            stale_prev_day = bool(lu and not _is_same_local_date(lu))
+            if stale_prev_day:
+                p_cur = 0
+                is_card_done = False
+            else:
+                is_card_done = str(attrs.get("complete", "")).lower() == "true" or (
+                    p_max > 0 and p_cur >= p_max
+                )
             read_cur = max(read_cur, p_cur)
             read_max = max(read_max, p_max)
-            if str(attrs.get("complete", "")).lower() == "true" or (p_max > 0 and p_cur >= p_max):
+            if is_card_done:
                 read_done = True
 
     return {
         "oauth_ready": oauth_ready,
         "country": country,
+        "profile_language": profile_language,
+        "profile_language_country": profile_language_country,
         "balance": balance,
         "checkin_available": checkin_found,
         "checkin_offer_id": checkin_offer_id,
@@ -725,14 +781,21 @@ def _run_read_to_earn_http(
     driver=None,
     account: Optional[Dict[str, Any]] = None,
     device_profile: Optional[Dict[str, str]] = None,
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, int]:
     """
     Execute Read-to-Earn promotions via pure HTTP with human-like randomized delays
     (default 18-42s), stop_event cancellation, mid-loop 401 refresh, and immediate stop on p == 0 or completion.
     Returns (checked_ok, articles_posted).
+    When the first article immediately returns p <= 0 with zero points earned (earned_total == 0),
+    returns checked_ok=False so later retries today are not locked out.
     """
     checked = True
     articles_posted = 0
+    earned_total = 0
+    zero_p_abort = False
+    initial_current = 0
+    initial_max = 0
     d_min, d_max = _resolve_read_delays(read_delay_min, read_delay_max)
     own_session = session is None
     cur_headers = dict(headers)
@@ -749,9 +812,17 @@ def _run_read_to_earn_http(
 
             cur_pts = _safe_int(attrs.get("progress"), 0)
             max_pts = _safe_int(attrs.get("max"), 0)
-            already_complete = str(attrs.get("complete", "")).lower() == "true" or (
-                max_pts > 0 and cur_pts >= max_pts
-            )
+            lu = str(attrs.get("last_updated") or "").strip()
+            stale_prev_day = bool(lu and not _is_same_local_date(lu))
+            if stale_prev_day:
+                cur_pts = 0
+                already_complete = False
+            else:
+                already_complete = str(attrs.get("complete", "")).lower() == "true" or (
+                    max_pts > 0 and cur_pts >= max_pts
+                )
+            initial_current = max(initial_current, cur_pts)
+            initial_max = max(initial_max, max_pts)
             if already_complete:
                 logger.info(f"移动阅读赚积分任务 ({offer_id}) 已完成 ({cur_pts}/{max_pts})，跳过。", "mobile")
                 continue
@@ -815,28 +886,104 @@ def _run_read_to_earn_http(
                 articles_posted += 1
                 try:
                     act_p = _safe_int(((r_art.json().get("response") or {}).get("activity") or {}).get("p", 0), 0)
-                    if act_p <= 0:
-                        logger.info(
-                            f"阅读任务 ({offer_id}) 返回 p=0（今日已达上限或受区域限制），立即停止。",
-                            "mobile",
-                        )
-                        break
-                    cur_pts += act_p
-                    if max_pts > 0 and cur_pts >= max_pts:
-                        logger.success(f"移动阅读赚积分任务已完成 ({cur_pts}/{max_pts})！", "mobile")
-                        break
                 except Exception:
-                    pass
+                    act_p = 0
+                if act_p <= 0:
+                    if earned_total == 0:
+                        checked = False
+                        zero_p_abort = True
+                    logger.info(
+                        f"阅读任务 ({offer_id}) 返回 p=0（今日已达上限或受区域/重置窗口限制），立即停止。",
+                        "mobile",
+                    )
+                    break
+                earned_total += act_p
+                cur_pts += act_p
+                if max_pts > 0 and cur_pts >= max_pts:
+                    logger.success(f"移动阅读赚积分任务已完成 ({cur_pts}/{max_pts})！", "mobile")
+                    break
     except Exception as e:
         logger.warn(f"移动阅读任务异常: {e}", "mobile")
         checked = False
     finally:
+        if isinstance(stats_out, dict):
+            stats_out.update(
+                {
+                    "earned_total": earned_total,
+                    "zero_p_abort": zero_p_abort,
+                    "initial_current": initial_current,
+                    "initial_max": initial_max,
+                }
+            )
         if own_session:
             try:
                 sess.close()
             except Exception:
                 pass
     return checked, articles_posted
+
+
+def _resolve_effective_read_progress(
+    summary: Dict[str, Any],
+    read_stats: Optional[Dict[str, Any]],
+    fallback_max: int = 0,
+) -> Tuple[int, int]:
+    """
+    Prevent reporting a bogus 30/30 after an immediate p=0 abort when the pre-run
+    Read-to-Earn counter was 0 and earned_total == 0.
+    """
+    cur = _safe_int((summary or {}).get("read_to_earn_current"), 0)
+    mx = _safe_int((summary or {}).get("read_to_earn_max"), 0)
+    if mx <= 0:
+        mx = max(0, _safe_int(fallback_max, 0))
+    if isinstance(read_stats, dict):
+        if mx <= 0:
+            mx = max(0, _safe_int(read_stats.get("initial_max"), 0))
+        if (
+            read_stats.get("zero_p_abort")
+            and _safe_int(read_stats.get("earned_total"), 0) == 0
+            and _safe_int(read_stats.get("initial_current"), 0) == 0
+        ):
+            cur = 0
+    return cur, mx
+
+
+def _send_type_103_with_alignment(
+    access_token: str,
+    device_profile: Dict[str, str],
+    dapi_country: str,
+    aligned_country: str = "",
+    session=None,
+    stop_event=None,
+) -> Tuple[int, str, List[str]]:
+    """
+    Send primary SAAndroid type=103 heartbeat for `dapi_country`.
+    If it returns p <= 0 and a single distinct `aligned_country` (from web_country or
+    profile.attributes.language) is known, send AT MOST ONE targeted SAAndroid type=103
+    for `aligned_country` using the exact same device profile.
+    Returns (heartbeat_p, heartbeat_country, attempted_countries).
+    """
+    if stop_event and stop_event.is_set():
+        return 0, dapi_country, []
+    attempted: List[str] = [dapi_country]
+    _, hb_p, _ = _post_type_103(access_token, device_profile, country=dapi_country, session=session)
+    hb_country = dapi_country
+    if hb_p <= 0 and aligned_country and not (stop_event and stop_event.is_set()):
+        attempted.append(aligned_country)
+        logger.info(
+            f"DAPI 移动连续心跳 (SAAndroid/{dapi_country}) 返回 p=0，"
+            f"使用账户语言/官网区域 ({aligned_country}) 补发一次 type=103...",
+            "mobile",
+        )
+        _, fb_p, _ = _post_type_103(access_token, device_profile, country=aligned_country, session=session)
+        if fb_p > 0:
+            hb_p = fb_p
+            hb_country = aligned_country
+            logger.success(
+                f"DAPI 移动连续心跳定向补发成功 (SAAndroid/{aligned_country})，实增 +{fb_p} 分！",
+                "mobile",
+            )
+    return hb_p, hb_country, attempted
 
 
 def run_mobile_checkin(
@@ -848,6 +995,8 @@ def run_mobile_checkin(
     skip_read_to_earn: bool = False,
     read_delay_min: Optional[float] = None,
     read_delay_max: Optional[float] = None,
+    fallback_country: str = "",
+    force_heartbeat: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute mobile app daily check-in and Read-to-Earn purely via DAPI.
@@ -913,6 +1062,11 @@ def run_mobile_checkin(
         summary_before = _parse_dapi_me_summary(me_data, oauth_ready=True)
         resp_obj = summary_before["raw"]
         country = summary_before["country"]
+        aligned_country = _resolve_aligned_country(
+            dapi_country=country,
+            fallback_country=fallback_country,
+            profile_language_country=summary_before.get("profile_language_country", ""),
+        )
         _persist_mobile_device_country(account, device_profile, country)
         headers = _build_mobile_headers(token, device_profile, country=country)
 
@@ -921,8 +1075,22 @@ def run_mobile_checkin(
         already_done = bool(summary_before["checkin_completed"] or pre_done)
 
         if already_done:
+            heartbeat_p = 0
+            heartbeat_country = country
+            attempted_hb_countries: List[str] = []
+            if force_heartbeat and not (stop_event and stop_event.is_set()):
+                heartbeat_p, heartbeat_country, attempted_hb_countries = _send_type_103_with_alignment(
+                    token,
+                    device_profile,
+                    dapi_country=country,
+                    aligned_country=aligned_country,
+                    session=session,
+                    stop_event=stop_event,
+                )
+
             read_checked = True
             read_posted = 0
+            read_stats: Dict[str, Any] = {}
             if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
                 read_checked, read_posted = _run_read_to_earn_http(
                     resp_obj,
@@ -935,29 +1103,45 @@ def run_mobile_checkin(
                     driver=driver,
                     account=account,
                     device_profile=device_profile,
+                    stats_out=read_stats,
                 )
 
             final_summary = summary_before
-            if read_posted > 0 and not (stop_event and stop_event.is_set()):
+            if (read_posted > 0 or heartbeat_p > 0) and not (stop_event and stop_event.is_set()):
                 _, after_me = _fetch_dapi_me(token, device_profile, country=country, session=session)
                 if after_me:
                     final_summary = _parse_dapi_me_summary(after_me, oauth_ready=True)
 
-            logger.success(
-                f"今日移动应用签到已完成 ({final_summary['checkin_current'] or 1}/{final_summary['checkin_target']})，已跳过重复签到。",
-                "mobile",
+            eff_read_cur, eff_read_max = _resolve_effective_read_progress(
+                final_summary,
+                read_stats,
+                fallback_max=summary_before.get("read_to_earn_max", 0),
             )
+            if heartbeat_p > 0:
+                logger.success(
+                    f"移动应用连续心跳补发成功 ({heartbeat_country}, +{heartbeat_p} 分)，今日移动签到已完成。",
+                    "mobile",
+                )
+            else:
+                logger.success(
+                    f"今日移动应用签到已完成 ({final_summary['checkin_current'] or 1}/{final_summary['checkin_target']})，已跳过重复签到。",
+                    "mobile",
+                )
             return {
                 "available": True,
                 "completed": True,
-                "skipped": (read_posted == 0),
+                "skipped": (read_posted == 0 and heartbeat_p <= 0),
                 "current": max(1, final_summary["checkin_current"]),
                 "target": final_summary["checkin_target"],
                 "streak_days": final_summary["checkin_streak"],
                 "read_to_earn_checked": read_checked,
-                "read_to_earn_current": final_summary["read_to_earn_current"],
-                "read_to_earn_max": final_summary["read_to_earn_max"],
+                "read_to_earn_current": eff_read_cur,
+                "read_to_earn_max": eff_read_max,
                 "country": country,
+                "dapi_country": country,
+                "heartbeat_p": heartbeat_p,
+                "heartbeat_country": heartbeat_country,
+                "attempted_heartbeat_countries": attempted_hb_countries,
             }
 
         checkin_offerid = summary_before["checkin_offer_id"]
@@ -967,6 +1151,7 @@ def run_mobile_checkin(
                 "mobile",
             )
             read_checked = True
+            read_stats_geo: Dict[str, Any] = {}
             if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
                 read_checked, _ = _run_read_to_earn_http(
                     resp_obj,
@@ -979,7 +1164,13 @@ def run_mobile_checkin(
                     driver=driver,
                     account=account,
                     device_profile=device_profile,
+                    stats_out=read_stats_geo,
                 )
+            eff_read_cur, eff_read_max = _resolve_effective_read_progress(
+                summary_before,
+                read_stats_geo,
+                fallback_max=summary_before.get("read_to_earn_max", 0),
+            )
             return {
                 "available": False,
                 "completed": False,
@@ -988,10 +1179,12 @@ def run_mobile_checkin(
                 "api_ok": False,
                 "sapphire_done": False,
                 "read_to_earn_checked": read_checked,
-                "read_to_earn_current": summary_before["read_to_earn_current"],
-                "read_to_earn_max": summary_before["read_to_earn_max"],
+                "read_to_earn_current": eff_read_cur,
+                "read_to_earn_max": eff_read_max,
                 "geo_blocked": True,
                 "country": country,
+                "dapi_country": country,
+                "heartbeat_p": 0,
             }
 
         # Compute local timezone offset for Gamification_Sapphire_DailyCheckIn
@@ -1024,6 +1217,8 @@ def run_mobile_checkin(
 
         checkin_ok = False
         heartbeat_p = 0
+        heartbeat_country = country
+        attempted_hb_countries: List[str] = []
         try:
             r = session.post(DAPI_ACTIVITIES, headers=headers, json=payload_101, timeout=20)
             logger.info(f"DAPI 签到响应 [{r.status_code}]: {r.text[:240]}", "mobile")
@@ -1045,12 +1240,20 @@ def run_mobile_checkin(
             if r.status_code in (200, 201):
                 checkin_ok = True
                 if not (stop_event and stop_event.is_set()):
-                    _, heartbeat_p, _ = _post_type_103(token, device_profile, country=country, session=session)
+                    heartbeat_p, heartbeat_country, attempted_hb_countries = _send_type_103_with_alignment(
+                        token,
+                        device_profile,
+                        dapi_country=country,
+                        aligned_country=aligned_country,
+                        session=session,
+                        stop_event=stop_event,
+                    )
         except Exception as e:
             logger.warn(f"DAPI 签到请求异常: {e}", "mobile")
 
         # Execute Read-to-Earn with human-like randomized delays
         read_checked = True
+        read_stats_main: Dict[str, Any] = {}
         if not skip_read_to_earn and not (stop_event and stop_event.is_set()):
             read_checked, _ = _run_read_to_earn_http(
                 resp_obj,
@@ -1063,6 +1266,7 @@ def run_mobile_checkin(
                 driver=driver,
                 account=account,
                 device_profile=device_profile,
+                stats_out=read_stats_main,
             )
 
         # Verify daily check-in and Read-to-Earn purely via /dapi/me (zero browser reloads!)
@@ -1072,6 +1276,12 @@ def run_mobile_checkin(
                 _, after_me = _fetch_dapi_me(token, device_profile, country=country, session=session)
                 if after_me:
                     summary_after = _parse_dapi_me_summary(after_me, oauth_ready=True)
+
+        eff_read_cur, eff_read_max = _resolve_effective_read_progress(
+            summary_after,
+            read_stats_main,
+            fallback_max=summary_before.get("read_to_earn_max", 0),
+        )
 
         if stop_event and stop_event.is_set():
             return {
@@ -1084,10 +1294,14 @@ def run_mobile_checkin(
                 "api_ok": checkin_ok,
                 "sapphire_done": bool(summary_after["checkin_completed"] or heartbeat_p > 0),
                 "read_to_earn_checked": False,
-                "read_to_earn_current": summary_after["read_to_earn_current"],
-                "read_to_earn_max": summary_after["read_to_earn_max"],
+                "read_to_earn_current": eff_read_cur,
+                "read_to_earn_max": eff_read_max,
                 "geo_blocked": False,
                 "country": country,
+                "dapi_country": country,
+                "heartbeat_p": heartbeat_p,
+                "heartbeat_country": heartbeat_country,
+                "attempted_heartbeat_countries": attempted_hb_countries,
             }
 
         sapphire_done_today = bool(
@@ -1098,9 +1312,10 @@ def run_mobile_checkin(
 
         error_code: Optional[str] = None
         if sapphire_done_today:
+            hb_note = f", 心跳={heartbeat_country}/+{heartbeat_p}" if heartbeat_p > 0 else ""
             logger.success(
-                f"移动应用每日签到 DAPI 核验成功 (区域={country}, 连续={summary_after['checkin_streak']} 天, "
-                f"阅读={summary_after['read_to_earn_current']}/{summary_after['read_to_earn_max']})！",
+                f"移动应用每日签到 DAPI 核验成功 (区域={country}{hb_note}, 连续={summary_after['checkin_streak']} 天, "
+                f"阅读={eff_read_cur}/{eff_read_max})！",
                 "mobile",
             )
             geo_blocked = False
@@ -1128,10 +1343,13 @@ def run_mobile_checkin(
             "api_ok": checkin_ok,
             "sapphire_done": sapphire_done_today,
             "read_to_earn_checked": read_checked,
-            "read_to_earn_current": summary_after["read_to_earn_current"],
-            "read_to_earn_max": summary_after["read_to_earn_max"],
+            "read_to_earn_current": eff_read_cur,
+            "read_to_earn_max": eff_read_max,
             "geo_blocked": geo_blocked,
             "country": country,
+            "dapi_country": country,
+            "heartbeat_p": heartbeat_p,
+            "heartbeat_country": heartbeat_country,
         }
         if error_code:
             res_payload["error"] = error_code

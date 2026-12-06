@@ -11,6 +11,7 @@ import random
 import time
 from typing import Optional
 
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -23,6 +24,24 @@ from app.engine.browser import (
     wait_for_document_ready,
 )
 from app.logger import logger
+
+DEFAULT_PAGE_LOAD_TIMEOUT = 45
+EXTERNAL_LINK_PAGE_LOAD_TIMEOUT = 12
+_UNSAFE_OFFER_HREF_TOKENS = (
+    "rewards.bing.com",
+    "bing.com/rewards",
+    "/rewards/",
+    "login.live.com",
+    "login.microsoftonline.com",
+    "account.microsoft.com",
+    "/login",
+    "/logout",
+    "signout",
+    "sign-out",
+    "logoff",
+    "fd/auth/signin",
+    "fd/auth/signout",
+)
 
 
 def _wake_bing_rewards_badge(driver, stop_event=None) -> None:
@@ -51,10 +70,131 @@ def _wake_bing_rewards_badge(driver, stop_event=None) -> None:
         pass
 
 
+def _get_current_page_load_timeout(driver) -> float:
+    """Read driver's current page_load timeout when available, falling back to DEFAULT_PAGE_LOAD_TIMEOUT (45s)."""
+    try:
+        timeouts = getattr(driver, "timeouts", None)
+        if timeouts is not None:
+            cur_pl = getattr(timeouts, "page_load", None)
+            if isinstance(cur_pl, (int, float)) and cur_pl > 0:
+                return float(cur_pl)
+    except Exception:
+        pass
+    return float(DEFAULT_PAGE_LOAD_TIMEOUT)
+
+
+def _stop_page_load_on_timeout(driver, context_label: str, exc: Exception) -> None:
+    """Immediately stop a stalled external page load via window.stop() and log a clear warning."""
+    logger.warn(
+        f"{context_label}加载超时（>{EXTERNAL_LINK_PAGE_LOAD_TIMEOUT}s），已调用 window.stop() 立即止损: {exc}",
+        "solver",
+    )
+    try:
+        driver.execute_script("window.stop();")
+    except Exception:
+        pass
+
+
+def _is_safe_serp_offer_link(el) -> bool:
+    """Return True if a candidate SERP link is visible and does not navigate to auth/logout/rewards URLs."""
+    try:
+        if not el.is_displayed():
+            return False
+        href = (el.get_attribute("href") or "").strip().lower()
+        if href:
+            if href.startswith("#") or href.startswith("javascript:"):
+                return False
+            if any(tok in href for tok in _UNSAFE_OFFER_HREF_TOKENS):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _find_serp_offer_links(driver, stop_event=None, wait_timeout: float = 4.0) -> list:
+    """
+    Locate organic SERP links on Bing search offer pages.
+    Polls briefly (up to ~4s) for standard `#b_results li.b_algo h2 a[href^='http']` results
+    in headless Edge, then falls back to safe entity/carousel/related-search links if absent.
+    """
+    primary_sel = "#b_results li.b_algo h2 a[href^='http']"
+    deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    while True:
+        if stop_event and stop_event.is_set():
+            return []
+        visible_primary = []
+        try:
+            for a in driver.find_elements(By.CSS_SELECTOR, primary_sel)[:8]:
+                if _is_safe_serp_offer_link(a):
+                    visible_primary.append(a)
+                    if len(visible_primary) >= 5:
+                        break
+        except Exception:
+            pass
+        if visible_primary:
+            return visible_primary
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if interruptible_sleep(min(0.5, remaining), stop_event):
+            return []
+
+    fallback_selectors = (
+        "#b_results .b_ans a[href^='http'], .b_entityTP a[href^='http'], #b_results a[href^='http']",
+        "#b_results .b_rs a[href], .b_rs a[href]",
+    )
+    for sel in fallback_selectors:
+        if stop_event and stop_event.is_set():
+            return []
+        visible_fallback = []
+        try:
+            for a in driver.find_elements(By.CSS_SELECTOR, sel)[:12]:
+                if _is_safe_serp_offer_link(a):
+                    visible_fallback.append(a)
+                    if len(visible_fallback) >= 5:
+                        break
+        except Exception:
+            continue
+        if visible_fallback:
+            return visible_fallback
+    return []
+
+
+def _wait_external_page_safely(driver, timeout: float = 10.0, stop_event=None) -> bool:
+    """
+    Wait briefly for an external offer link page to become interactive/complete.
+    Allows Selenium's tightened page_load_timeout TimeoutException to surface immediately
+    so stalled foreign sites are aborted with window.stop() instead of hanging for 45s.
+    """
+    try:
+        state = driver.execute_script("return document.readyState;")
+        if state in ("interactive", "complete"):
+            return True
+    except TimeoutException as exc:
+        _stop_page_load_on_timeout(driver, "外链页面", exc)
+        return False
+    except Exception:
+        if stop_event and stop_event.is_set():
+            return False
+
+    ready = wait_for_document_ready(driver, timeout=timeout, stop_event=stop_event)
+    if not ready and not (stop_event and stop_event.is_set()):
+        logger.warn(
+            f"外链页面在 {int(round(timeout))}s 内未完成加载，已调用 window.stop() 立即止损。",
+            "solver",
+        )
+        try:
+            driver.execute_script("window.stop();")
+        except Exception:
+            pass
+    return ready
+
+
 def _trigger_bing_search_offer_engagement(driver, stop_event=None):
     """
     For Bing SERP URL-offer tasks (e.g. REWARDSQUIZ_DailySet_UrlOffer / BTDSUOID / RewardsDO / ML2G76),
-    wake the Bing Rewards corner flyout via native click and perform an organic SERP click-through.
+    wake the Bing Rewards corner flyout via native click and perform an organic SERP click-through
+    with tightened external page_load_timeout protection and post-return beacon focus activation.
     """
     cur_url = (driver.current_url or "").lower()
     if "bing.com/search" not in cur_url:
@@ -83,33 +223,51 @@ def _trigger_bing_search_offer_engagement(driver, stop_event=None):
     )
     if any(k in cur_url for k in offer_tokens):
         search_tab = driver.current_window_handle
+        prev_timeout = _get_current_page_load_timeout(driver)
+        timeout_tightened = False
+        did_interact = False
+        before: set = set()
         try:
-            links = driver.find_elements(By.CSS_SELECTOR, "#b_results li.b_algo h2 a[href^='http']")
-            visible_links = []
-            for a in links[:5]:
-                try:
-                    if a.is_displayed():
-                        visible_links.append(a)
-                except Exception:
-                    continue
-
-            if visible_links:
+            visible_links = _find_serp_offer_links(driver, stop_event=stop_event, wait_timeout=4.0)
+            if visible_links and not (stop_event and stop_event.is_set()):
                 target_link = random.choice(visible_links[:3])
                 before = set(driver.window_handles)
                 before_url = driver.current_url or ""
 
-                if native_click(driver, target_link, pause_range=(0.25, 0.55), js_fallback=True, stop_event=stop_event):
+                try:
+                    driver.set_page_load_timeout(EXTERNAL_LINK_PAGE_LOAD_TIMEOUT)
+                    timeout_tightened = True
+                except Exception:
+                    pass
+
+                clicked = False
+                try:
+                    clicked = native_click(
+                        driver,
+                        target_link,
+                        pause_range=(0.25, 0.55),
+                        js_fallback=True,
+                        stop_event=stop_event,
+                    )
+                except TimeoutException as exc:
+                    _stop_page_load_on_timeout(driver, "外链点击导航", exc)
+                    clicked = True
+
+                if clicked:
+                    did_interact = True
                     if human_sleep(1.2, 2.0, stop_event):
                         return
                     new_handles = [h for h in driver.window_handles if h not in before]
                     if new_handles:
                         try:
                             driver.switch_to.window(new_handles[0])
-                            wait_for_document_ready(driver, 10, stop_event=stop_event)
-                            if not (stop_event and stop_event.is_set()):
+                            ready = _wait_external_page_safely(driver, timeout=10.0, stop_event=stop_event)
+                            if ready and not (stop_event and stop_event.is_set()):
                                 simulate_scroll(driver, steps=random.randint(1, 2), stop_event=stop_event)
-                            if not (stop_event and stop_event.is_set()):
+                            if ready and not (stop_event and stop_event.is_set()):
                                 human_sleep(3.5, 6.5, stop_event)
+                        except TimeoutException as exc:
+                            _stop_page_load_on_timeout(driver, "外链新标签页", exc)
                         finally:
                             if not (stop_event and stop_event.is_set()):
                                 try:
@@ -129,24 +287,56 @@ def _trigger_bing_search_offer_engagement(driver, stop_event=None):
                                     pass
                     elif (driver.current_url or "") != before_url:
                         try:
-                            wait_for_document_ready(driver, 10, stop_event=stop_event)
-                            if not (stop_event and stop_event.is_set()):
+                            ready = _wait_external_page_safely(driver, timeout=10.0, stop_event=stop_event)
+                            if ready and not (stop_event and stop_event.is_set()):
                                 simulate_scroll(driver, steps=random.randint(1, 2), stop_event=stop_event)
-                            if not (stop_event and stop_event.is_set()):
+                            if ready and not (stop_event and stop_event.is_set()):
                                 human_sleep(3.5, 6.5, stop_event)
+                        except TimeoutException as exc:
+                            _stop_page_load_on_timeout(driver, "外链同标签页", exc)
                         finally:
                             if not (stop_event and stop_event.is_set()):
                                 try:
                                     driver.back()
                                     wait_for_document_ready(driver, 10, stop_event=stop_event)
+                                except TimeoutException as exc:
+                                    _stop_page_load_on_timeout(driver, "返回必应搜索页", exc)
                                 except Exception:
                                     pass
+        except TimeoutException as exc:
+            _stop_page_load_on_timeout(driver, "搜索活动外链交互", exc)
+            if not (stop_event and stop_event.is_set()):
+                try:
+                    for h in list(driver.window_handles):
+                        if before and h not in before:
+                            try:
+                                driver.switch_to.window(h)
+                                driver.close()
+                            except Exception:
+                                pass
+                    driver.switch_to.window(search_tab)
+                except Exception:
+                    pass
         except Exception:
             if not (stop_event and stop_event.is_set()):
                 try:
                     driver.switch_to.window(search_tab)
                 except Exception:
                     pass
+        finally:
+            if timeout_tightened:
+                try:
+                    driver.set_page_load_timeout(prev_timeout)
+                except Exception:
+                    pass
+
+        if did_interact and not (stop_event and stop_event.is_set()):
+            try:
+                driver.execute_script("try { window.focus(); } catch (e) {}")
+            except Exception:
+                pass
+            simulate_scroll(driver, steps=1, stop_event=stop_event)
+            human_sleep(0.8, 1.6, stop_event)
 
 
 def solve_page_activities(driver, stop_event=None) -> str:
