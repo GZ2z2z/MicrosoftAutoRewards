@@ -356,6 +356,7 @@ def _bootstrap_oauth_via_driver(
     own_session = session is None
     sess = session or create_http_session(impersonate="chrome", headers=_build_oauth_headers(device_profile))
     try:
+        logger.info("已获取移动应用 OAuth 授权码，正在通过安全 HTTP 会话交换访问令牌...", "mobile")
         resp = sess.post(
             TOKEN_URL,
             data={

@@ -423,10 +423,10 @@ class TestDailyCardAndSerpOfferReliability(unittest.TestCase):
 
 class TestAppVersionV221(unittest.TestCase):
     def test_app_version_constant_and_ui_and_main_integration(self):
-        self.assertEqual(cfg_mod.APP_VERSION, "2.2.2")
+        self.assertEqual(cfg_mod.APP_VERSION, "2.2.4")
 
         html = (ROOT_DIR / "app" / "ui" / "web" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("Desktop Automation · v2.2.2", html)
+        self.assertIn("Desktop Automation · v2.2.4", html)
 
         main_src = (ROOT_DIR / "main.py").read_text(encoding="utf-8")
         self.assertIn("APP_VERSION", main_src)

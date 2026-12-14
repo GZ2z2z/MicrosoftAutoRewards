@@ -33,7 +33,7 @@ def get_app_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.4"
 
 BUNDLE_DIR = get_bundle_dir()
 APP_DIR = get_app_dir()

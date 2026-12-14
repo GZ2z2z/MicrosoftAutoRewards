@@ -148,6 +148,14 @@ def release_profile_locks(profile_dir: Path):
     matches this profile_dir (plus their recursive child processes such as
     crashpad-handler / renderers). Never touch other accounts or the user's normal Edge windows.
     """
+    access_denied_warned = False
+
+    def _warn_access_denied(exc: Exception) -> None:
+        nonlocal access_denied_warned
+        if not access_denied_warned:
+            access_denied_warned = True
+            logger.warn(f"清理浏览器配置残留进程时权限不足 (AccessDenied): {exc}", "browser")
+
     matched_roots = list(_matching_profile_procs(profile_dir))
     procs_by_pid = {}
     for proc in matched_roots:
@@ -156,32 +164,108 @@ def release_profile_locks(profile_dir: Path):
             for child in proc.children(recursive=True):
                 try:
                     procs_by_pid[child.pid] = child
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                except psutil.AccessDenied as exc:
+                    _warn_access_denied(exc)
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
                     continue
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        except psutil.AccessDenied as exc:
+            _warn_access_denied(exc)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
 
     procs = list(procs_by_pid.values())
     for proc in procs:
         try:
             proc.terminate()
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        except psutil.AccessDenied as exc:
+            _warn_access_denied(exc)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
     if procs:
         _, alive = psutil.wait_procs(procs, timeout=2.5)
+        killed: List[psutil.Process] = []
         for proc in alive:
             try:
                 proc.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                killed.append(proc)
+            except psutil.AccessDenied as exc:
+                _warn_access_denied(exc)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                pass
+        if killed:
+            try:
+                psutil.wait_procs(killed, timeout=1.5)
+            except psutil.AccessDenied as exc:
+                _warn_access_denied(exc)
+            except Exception:
                 pass
 
-    for lock_name in ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"]:
+    for lock_name in [
+        "lockfile",
+        "SingletonLock",
+        "SingletonSocket",
+        "SingletonCookie",
+        "DevToolsActivePort",
+    ]:
         lf = profile_dir / lock_name
         if lf.exists() or lf.is_symlink():
             try:
                 lf.unlink(missing_ok=True)
-            except Exception:
+            except Exception as exc:
+                logger.warn(f"清理浏览器锁文件失败 ({lock_name}): {exc}", "browser")
+
+
+def _cleanup_service_process(service) -> None:
+    """Stop a WebDriver Service and reap its process + recursive children after launch failure."""
+    if service is None:
+        return
+
+    tracked_procs: List[psutil.Process] = []
+    try:
+        svc_proc = getattr(service, "process", None)
+        pid = getattr(svc_proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            parent = psutil.Process(pid)
+            tracked_procs.append(parent)
+            try:
+                tracked_procs.extend(parent.children(recursive=True))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        pass
+    except Exception:
+        pass
+
+    stop_fn = getattr(service, "stop", None)
+    if callable(stop_fn):
+        try:
+            stop_fn()
+        except Exception:
+            pass
+
+    still_alive: List[psutil.Process] = []
+    for proc in tracked_procs:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                proc.terminate()
+                still_alive.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if still_alive:
+        try:
+            _, alive = psutil.wait_procs(still_alive, timeout=1.5)
+            killed: List[psutil.Process] = []
+            for proc in alive:
+                try:
+                    proc.kill()
+                    killed.append(proc)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    pass
+            if killed:
+                psutil.wait_procs(killed, timeout=1.5)
+        except Exception:
+            pass
 
 
 def cleanup_driver_process(
@@ -413,16 +497,24 @@ def create_driver(
             release_profile_locks(profile_dir)
             raise RuntimeError("浏览器启动已响应停止信号而取消")
 
+    def _launch_webdriver(is_chrome: bool, launch_mode: str):
+        service = build_service(is_chrome=is_chrome)
+        options = build_browser_options(profile_dir, mode=launch_mode, is_chrome=is_chrome)
+        try:
+            if is_chrome:
+                return webdriver.Chrome(options=options, service=service)
+            return webdriver.Edge(options=options, service=service)
+        except Exception:
+            _cleanup_service_process(service)
+            raise
+
     driver = None
     effective_mode = mode
 
     if chosen == "chrome":
         logger.info(f"正在启动 Google Chrome ({mode})...", "browser")
         try:
-            driver = webdriver.Chrome(
-                options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
-                service=build_service(is_chrome=True),
-            )
+            driver = _launch_webdriver(is_chrome=True, launch_mode=mode)
         except Exception as chrome_err:
             _abort_if_stopped()
             if mode != "headless":
@@ -430,20 +522,14 @@ def create_driver(
                 release_profile_locks(profile_dir)
                 _abort_if_stopped()
                 effective_mode = "headless"
-                driver = webdriver.Chrome(
-                    options=build_browser_options(profile_dir, mode="headless", is_chrome=True),
-                    service=build_service(is_chrome=True),
-                )
+                driver = _launch_webdriver(is_chrome=True, launch_mode="headless")
             else:
                 release_profile_locks(profile_dir)
                 raise
     else:
         try:
             logger.info(f"正在启动 Microsoft Edge ({mode})...", "browser")
-            driver = webdriver.Edge(
-                options=build_browser_options(profile_dir, mode=mode, is_chrome=False),
-                service=build_service(is_chrome=False),
-            )
+            driver = _launch_webdriver(is_chrome=False, launch_mode=mode)
         except Exception as edge_err:
             _abort_if_stopped()
             if mode != "headless":
@@ -452,28 +538,19 @@ def create_driver(
                 _abort_if_stopped()
                 try:
                     effective_mode = "headless"
-                    driver = webdriver.Edge(
-                        options=build_browser_options(profile_dir, mode="headless", is_chrome=False),
-                        service=build_service(is_chrome=False),
-                    )
+                    driver = _launch_webdriver(is_chrome=False, launch_mode="headless")
                 except Exception as edge_hl_err:
                     _abort_if_stopped()
                     logger.warn(f"Edge 无头模式亦失败 ({edge_hl_err})，尝试回退至原生 Chrome...", "browser")
                     release_profile_locks(profile_dir)
                     _abort_if_stopped()
                     effective_mode = mode
-                    driver = webdriver.Chrome(
-                        options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
-                        service=build_service(is_chrome=True),
-                    )
+                    driver = _launch_webdriver(is_chrome=True, launch_mode=mode)
             else:
                 logger.warn(f"Edge 启动失败 ({edge_err})，尝试回退至原生 Chrome...", "browser")
                 release_profile_locks(profile_dir)
                 _abort_if_stopped()
-                driver = webdriver.Chrome(
-                    options=build_browser_options(profile_dir, mode=mode, is_chrome=True),
-                    service=build_service(is_chrome=True),
-                )
+                driver = _launch_webdriver(is_chrome=True, launch_mode=mode)
 
     try:
         driver._mar_mode = effective_mode

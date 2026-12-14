@@ -1003,11 +1003,12 @@ class RewardsOrchestrator:
                     return False
 
                 _write_login_sentinel(prof_dir, proc.pid, acc_id)
+                target_email = account.get("email") or "目标微软账号"
                 logger.success(
                     f"已为【{account.get('name') or account['id']}】打开独立 Edge 登录窗口（不会自动关闭）：\n"
-                    "  1) 若自动登录了系统默认账号，请先在第一个标签页 (edge://settings/profiles) 点击注销；\n"
-                    f"  2) 在第二个标签页登录 {account.get('email') or '目标微软账号'}；\n"
-                    "  3) 登录完成后请自行手动关闭该 Edge 窗口，回到本软件点击「实时检测状态」即可。",
+                    f"  1) 【必做】先在第 1 个标签页 (edge://settings/profiles) 登录 {target_email} 的 Edge 浏览器配置文件（若自动登录了系统默认账号请先注销再切换；Edge 30 分钟浏览打卡强依赖此浏览器级 Profile 绑定）；\n"
+                    f"  2) 再切换到第 2 个标签页 (rewards.bing.com/dashboard) 确认 {target_email} 的网页登录态正常；\n"
+                    "  3) 两处均确认登录后请自行手动关闭该 Edge 窗口保存配置，回到本软件点击「实时检测状态」即可。",
                     "auth",
                 )
                 return True
@@ -1656,6 +1657,7 @@ class RewardsOrchestrator:
                             acc_id,
                         ),
                         initial_tile=init_edge_tile,
+                        profile_dir=prof_dir,
                     )
                     did_work = True
                     if "auto_claim" in run_set and not self._stop_event.is_set():

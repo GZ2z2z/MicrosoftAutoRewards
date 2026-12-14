@@ -423,6 +423,7 @@ def main():
         sys.exit(0 if ok else 1)
 
     if args.cli_inspect:
+        _assign_kill_on_close_job()
         try:
             snap = orchestrator.inspect_account(args.cli_inspect, headless=None)
             print(json.dumps(snap, ensure_ascii=False, indent=2))
@@ -432,6 +433,7 @@ def main():
         sys.exit(0 if snap else 1)
 
     if args.cli_run:
+        _assign_kill_on_close_job()
         mods = [m.strip() for m in args.modules.split(",") if m.strip()] if args.modules else None
         try:
             snap = orchestrator.run_pipeline(account_id=args.cli_run, modules=mods, silent=False)

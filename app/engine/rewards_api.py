@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -250,28 +253,347 @@ def read_encrypted_json(
 
 
 # ---------------------------------------------------------------------------
-# HTTP session factory (curl_cffi TLS impersonation + realistic fallback)
+# HTTP session factory (curl_cffi TLS impersonation + OS IPv4 resolve + requests fallback)
 # ---------------------------------------------------------------------------
+
+_MISSING = object()
+_SYSTEM_DNS_FALLBACK_LOCK = threading.Lock()
+_FORCE_SYSTEM_DNS_FALLBACK = False
+_CURL_CONNECT_TIMEOUT_SEC = 6
+
+
+def reset_http_fallback_state() -> None:
+    """Reset the process-wide curl_cffi -> system DNS circuit breaker (for tests)."""
+    global _FORCE_SYSTEM_DNS_FALLBACK
+    with _SYSTEM_DNS_FALLBACK_LOCK:
+        _FORCE_SYSTEM_DNS_FALLBACK = False
+
+
+def _is_system_dns_fallback_forced() -> bool:
+    with _SYSTEM_DNS_FALLBACK_LOCK:
+        return _FORCE_SYSTEM_DNS_FALLBACK
+
+
+def _trip_system_dns_fallback() -> bool:
+    """
+    Trip the process-wide circuit breaker so subsequent HTTP requests in this process
+    go directly through OS native DNS (requests.Session).
+    Returns True only on the initial False -> True transition.
+    """
+    global _FORCE_SYSTEM_DNS_FALLBACK
+    with _SYSTEM_DNS_FALLBACK_LOCK:
+        if _FORCE_SYSTEM_DNS_FALLBACK:
+            return False
+        _FORCE_SYSTEM_DNS_FALLBACK = True
+        return True
+
+_RESILIENT_TRANSPORT_ERROR_TOKENS = (
+    "curl: (28)",
+    "curl: (6)",
+    "curl: (7)",
+    "curl: (52)",
+    "curl: (56)",
+    "timed out",
+    "timeout",
+    "could not resolve",
+    "resolve",
+    "failed to connect",
+    "connection reset",
+    "empty reply",
+    "recv failure",
+    "name resolution",
+)
+
+_REQUESTS_SUPPORTED_KWARGS = frozenset(
+    {
+        "params",
+        "data",
+        "json",
+        "headers",
+        "cookies",
+        "files",
+        "auth",
+        "timeout",
+        "allow_redirects",
+        "proxies",
+        "verify",
+        "cert",
+        "stream",
+    }
+)
+
+
+def _build_ipv4_resolve_entry(url: str) -> Optional[str]:
+    """
+    Pre-resolve `url`'s hostname to an IPv4 address using the OS native DNS stack
+    (socket.getaddrinfo with AF_INET) and return a libcurl CURLOPT_RESOLVE entry
+    formatted as 'host:port:ipv4'.
+    This bypasses curl_cffi's bundled c-ares resolver when virtual NICs (e.g. Tailscale)
+    advertise unroutable IPv6 placeholder DNS servers like fec0:0:0:ffff::1.
+    Returns None safely for IP literals, non-HTTP URLs, or resolution failures.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return None
+        host = parsed.hostname
+        if not host:
+            return None
+        try:
+            ipaddress.ip_address(host)
+            return None
+        except ValueError:
+            pass
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).strip()
+            try:
+                ipaddress.IPv4Address(ip_str)
+                return f"{host}:{port}:{ip_str}"
+            except ValueError:
+                continue
+    except Exception:
+        return None
+    return None
+
+
+def _is_resilient_transport_error(exc: BaseException) -> bool:
+    """Return True when `exc` represents a curl_cffi DNS/timeout/connect transport error."""
+    if isinstance(exc, (TimeoutError, ConnectionError, requests.exceptions.RequestException)):
+        return True
+    try:
+        from curl_cffi import CurlError
+        from curl_cffi.requests.errors import RequestsError
+
+        if isinstance(exc, (CurlError, RequestsError)):
+            return True
+    except Exception:
+        pass
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _RESILIENT_TRANSPORT_ERROR_TOKENS)
+
+
+def _copy_cookies(src_cookies: Any, dst_cookies: Any) -> None:
+    """Copy cookies safely across curl_cffi Cookies, RequestsCookieJar, CookieJar, or dict."""
+    if src_cookies is None or dst_cookies is None:
+        return
+    jar = getattr(src_cookies, "jar", src_cookies)
+    try:
+        if isinstance(jar, dict):
+            for k, v in jar.items():
+                try:
+                    dst_cookies.set(str(k), str(v))
+                except Exception:
+                    pass
+            return
+        for item in jar:
+            if hasattr(item, "name") and hasattr(item, "value"):
+                set_kwargs: Dict[str, Any] = {}
+                if getattr(item, "domain", None):
+                    set_kwargs["domain"] = item.domain
+                if getattr(item, "path", None):
+                    set_kwargs["path"] = item.path
+                try:
+                    dst_cookies.set(item.name, item.value, **set_kwargs)
+                except Exception:
+                    try:
+                        dst_cookies.set(item.name, item.value)
+                    except Exception:
+                        pass
+            elif isinstance(item, str):
+                try:
+                    val = src_cookies.get(item)
+                    if val is not None:
+                        dst_cookies.set(item, val)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+class _ResilientHttpSession:
+    """
+    Lightweight proxy around a curl_cffi Session providing two-layer DNS/timeout resilience:
+    1. Layer 1: Pre-resolves IPv4 via OS native socket.getaddrinfo and injects
+       CurlOpt.RESOLVE=['host:port:ipv4'] (alongside CurlOpt.IPRESOLVE=1) so curl_cffi
+       keeps full Chrome TLS impersonation without hitting c-ares IPv6 DNS blackholes.
+    2. Layer 2: If curl_cffi still raises a DNS/timeout/connection error, lazily creates a
+       standard requests.Session with identical headers/cookies (never python-requests UA),
+       transparently retries ONCE via OS DNS, and syncs response cookies back.
+    """
+
+    def __init__(
+        self,
+        primary_session: Any,
+        *,
+        curl_resolve_opt: Any = None,
+        fallback_factory: Any = None,
+    ):
+        self._primary = primary_session
+        self._curl_resolve_opt = curl_resolve_opt
+        self._fallback_factory = fallback_factory or requests.Session
+        self._fallback: Any = None
+        self._use_fallback_directly: bool = False
+
+    @property
+    def headers(self):
+        return self._primary.headers
+
+    @headers.setter
+    def headers(self, value):
+        self._primary.headers = value
+
+    @property
+    def cookies(self):
+        return self._primary.cookies
+
+    @cookies.setter
+    def cookies(self, value):
+        self._primary.cookies = value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._primary, name)
+
+    def __enter__(self) -> "_ResilientHttpSession":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _get_or_create_fallback(self) -> Any:
+        if self._fallback is None:
+            self._fallback = self._fallback_factory()
+        merged_headers = dict(getattr(self._primary, "headers", None) or {})
+        ua = merged_headers.get("User-Agent") or merged_headers.get("user-agent") or ""
+        if not ua or "python-requests" in str(ua).lower():
+            merged_headers["User-Agent"] = DEFAULT_EDGE_UA
+        try:
+            self._fallback.headers.clear()
+            self._fallback.headers.update(merged_headers)
+        except Exception:
+            pass
+        _copy_cookies(getattr(self._primary, "cookies", None), getattr(self._fallback, "cookies", None))
+        return self._fallback
+
+    def _call_primary(self, method: str, url: str, **kwargs) -> Any:
+        resolve_opt = self._curl_resolve_opt
+        curl_opts = getattr(self._primary, "curl_options", None)
+        injected = False
+        prev_resolve = _MISSING
+        if resolve_opt is not None and isinstance(curl_opts, dict):
+            entry = _build_ipv4_resolve_entry(url)
+            if entry:
+                prev_resolve = curl_opts.get(resolve_opt, _MISSING)
+                curl_opts[resolve_opt] = [entry]
+                injected = True
+        try:
+            if hasattr(self._primary, "request"):
+                return self._primary.request(method, url, **kwargs)
+            return getattr(self._primary, method.lower())(url, **kwargs)
+        finally:
+            if injected and isinstance(curl_opts, dict):
+                if prev_resolve is _MISSING:
+                    curl_opts.pop(resolve_opt, None)
+                else:
+                    curl_opts[resolve_opt] = prev_resolve
+
+    def _execute_fallback(self, method: str, url: str, **kwargs) -> Any:
+        fb = self._get_or_create_fallback()
+        req_kwargs: Dict[str, Any] = {
+            k: v for k, v in kwargs.items() if k in _REQUESTS_SUPPORTED_KWARGS
+        }
+        if "proxies" not in req_kwargs and kwargs.get("proxy"):
+            proxy_val = kwargs["proxy"]
+            req_kwargs["proxies"] = {"http": proxy_val, "https": proxy_val}
+        if hasattr(fb, "request"):
+            resp = fb.request(method, url, **req_kwargs)
+        else:
+            resp = getattr(fb, method.lower())(url, **req_kwargs)
+
+        # Write response/session cookies back to primary session so callers see updated state
+        _copy_cookies(getattr(fb, "cookies", None), getattr(self._primary, "cookies", None))
+        _copy_cookies(getattr(resp, "cookies", None), getattr(self._primary, "cookies", None))
+        return resp
+
+    def _call_fallback(self, method: str, url: str, orig_exc: BaseException, **kwargs) -> Any:
+        try:
+            resp = self._execute_fallback(method, url, **kwargs)
+        except Exception as fb_exc:
+            try:
+                parsed = urllib.parse.urlsplit(str(url or ""))
+                safe_target = f"{parsed.hostname or ''}{parsed.path or ''}" or "target"
+            except Exception:
+                safe_target = "target"
+            logger.warn(
+                f"curl_cffi ({orig_exc}) 与系统 DNS 回退重试均失败 ({fb_exc}): {safe_target}",
+                "network",
+            )
+            raise
+
+        self._use_fallback_directly = True
+        if _trip_system_dns_fallback():
+            logger.info(
+                "检测到虚拟网卡或 DNS 解析超时，本进程后续 HTTP 请求已自动切换为系统原生 DNS 会话。",
+                "network",
+            )
+        return resp
+
+    def request(self, method: str, url: str, **kwargs) -> Any:
+        if self._use_fallback_directly or _is_system_dns_fallback_forced():
+            return self._execute_fallback(method, url, **kwargs)
+        try:
+            return self._call_primary(method, url, **kwargs)
+        except Exception as exc:
+            if not _is_resilient_transport_error(exc):
+                raise
+            return self._call_fallback(method, url, exc, **kwargs)
+
+    def get(self, url: str, **kwargs) -> Any:
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs) -> Any:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs) -> Any:
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url: str, **kwargs) -> Any:
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs) -> Any:
+        return self.request("HEAD", url, **kwargs)
+
+    def patch(self, url: str, **kwargs) -> Any:
+        return self.request("PATCH", url, **kwargs)
+
+    def options(self, url: str, **kwargs) -> Any:
+        return self.request("OPTIONS", url, **kwargs)
+
+    def close(self) -> None:
+        for sess in (self._primary, self._fallback):
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
 
 def create_http_session(
     impersonate: str = "chrome",
     headers: Optional[Dict[str, str]] = None,
 ):
     """
-    Create an HTTP session using curl_cffi (Chrome/Edge TLS fingerprint) when available,
-    falling back gracefully to requests.Session with realistic Edge headers (never python-requests UA).
+    Create an HTTP session using curl_cffi (Chrome/Edge TLS fingerprint) wrapped in
+    _ResilientHttpSession (OS IPv4 pre-resolution + fast connect timeout + sticky process-wide
+    requests.Session DNS circuit breaker), falling back gracefully to requests.Session with
+    realistic Edge headers (never python-requests UA).
     """
-    session = None
-    try:
-        from curl_cffi import requests as curl_requests
-
-        try:
-            session = curl_requests.Session(impersonate=impersonate)
-        except Exception:
-            session = curl_requests.Session(impersonate="chrome")
-    except Exception:
-        session = requests.Session()
-
     base_headers: Dict[str, str] = {
         "User-Agent": DEFAULT_EDGE_UA,
         "Accept": "application/json, text/plain, */*",
@@ -285,7 +607,44 @@ def create_http_session(
     if not ua or "python-requests" in ua.lower():
         base_headers["User-Agent"] = DEFAULT_EDGE_UA
 
+    # Sticky process-wide circuit breaker: once curl_cffi timed out and OS DNS succeeded,
+    # skip curl_cffi immediately for all subsequent sessions in this process.
+    if _is_system_dns_fallback_forced():
+        session = requests.Session()
+        session.headers.update(base_headers)
+        return session
+
+    session = None
+    is_curl_cffi = False
+    curl_resolve_opt = None
+    try:
+        from curl_cffi import CurlOpt, requests as curl_requests
+
+        curl_resolve_opt = getattr(CurlOpt, "RESOLVE", None)
+        ipresolve_opt = getattr(CurlOpt, "IPRESOLVE", None)
+        connecttimeout_opt = getattr(CurlOpt, "CONNECTTIMEOUT", None)
+        init_curl_opts: Dict[Any, Any] = {}
+        if ipresolve_opt is not None:
+            init_curl_opts[ipresolve_opt] = 1
+        if connecttimeout_opt is not None:
+            init_curl_opts[connecttimeout_opt] = _CURL_CONNECT_TIMEOUT_SEC
+
+        try:
+            session = curl_requests.Session(impersonate=impersonate, curl_options=dict(init_curl_opts))
+            is_curl_cffi = True
+        except Exception:
+            try:
+                session = curl_requests.Session(impersonate="chrome", curl_options=dict(init_curl_opts))
+                is_curl_cffi = True
+            except Exception:
+                session = curl_requests.Session(impersonate="chrome")
+                is_curl_cffi = True
+    except Exception:
+        session = requests.Session()
+
     session.headers.update(base_headers)
+    if is_curl_cffi:
+        return _ResilientHttpSession(session, curl_resolve_opt=curl_resolve_opt)
     return session
 
 
